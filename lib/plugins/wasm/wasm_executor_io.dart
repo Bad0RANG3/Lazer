@@ -5,9 +5,10 @@ import 'dart:typed_data';
 
 import 'package:wasd/wasm.dart' as wasm;
 
+import 'wasm_compiled_io.dart';
 import 'wasm_module_policy.dart';
 
-typedef _Boot = (SendPort, TransferableTypedData, bool);
+typedef _Boot = (SendPort, TransferableTypedData, int);
 
 typedef _HostHandler = Future<Uint8List> Function(
   String operation,
@@ -23,6 +24,7 @@ final class WasmWorker {
   final _HostHandler _hostCall;
   final _stopped = Completer<void>();
   Isolate? _isolate;
+  CompiledCanvas? _canvas;
   ReceivePort? _events;
   SendPort? _commands;
   bool _spawning = false;
@@ -31,12 +33,13 @@ final class WasmWorker {
 
   Future<void> get settled => _stopped.future;
 
-  void start(Uint8List module, {required bool hasHostCall}) {
+  void start(Uint8List module, {required bool compileCanvas}) {
+    if (compileCanvas) _canvas = CompiledCanvas.tryCreate();
     final copy = TransferableTypedData.fromList([module]);
     final events = _events = ReceivePort();
     events.listen(_onEvent);
     _spawning = true;
-    unawaited(_spawn((events.sendPort, copy, hasHostCall)));
+    unawaited(_spawn((events.sendPort, copy, _canvas?.address ?? 0)));
   }
 
   Future<void> _spawn(_Boot boot) async {
@@ -132,11 +135,15 @@ final class WasmWorker {
     if (_closed) return;
     _closed = true;
     _commands = null;
+    // Isolate.kill alone cannot preempt a synchronous native guest call.
+    _canvas?.interrupt();
     _isolate?.kill(priority: Isolate.immediate);
     if (!_spawning && _isolate == null) _finish();
   }
 
   void _finish() {
+    _canvas?.destroy();
+    _canvas = null;
     _events?.close();
     _events = null;
     if (!_stopped.isCompleted) _stopped.complete();
@@ -144,15 +151,29 @@ final class WasmWorker {
 }
 
 void _runWorker(_Boot boot) {
-  final (replies, payload, hasHostCall) = boot;
+  final (replies, payload, canvasAddress) = boot;
   try {
     final bytes = payload.materialize();
     validateWasmPluginModule(bytes.asUint8List());
+    if (canvasAddress != 0) {
+      final canvas = CompiledCanvas.attach(canvasAddress);
+      canvas.open(bytes.asUint8List());
+      final commands = ReceivePort();
+      replies.send(commands.sendPort);
+      commands.listen((Object? request) {
+        try {
+          final data = (request as TransferableTypedData).materialize();
+          final result = canvas.call(data.asUint8List());
+          replies.send(TransferableTypedData.fromList([result]));
+        } catch (error) {
+          replies.send(_reason(error));
+          commands.close();
+        }
+      });
+      return;
+    }
     final module = wasm.Module(bytes);
     final descriptors = wasm.Module.imports(module);
-    if (descriptors.isEmpty && hasHostCall) {
-      // A host-enabled executor may run compute-only modules too.
-    }
     if (descriptors.isNotEmpty &&
         !(descriptors.length == 1 &&
             descriptors.single.module == 'lazer' &&

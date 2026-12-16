@@ -37,6 +37,7 @@ final class WasmExecutor {
     Uint8List module,
     Duration timeout, {
     WasmHostCall? hostCall,
+    bool compileCanvas = false,
   }) async {
     if (_phase != _Phase.fresh) {
       throw StateError('A WasmExecutor can only be started once.');
@@ -47,7 +48,7 @@ final class WasmExecutor {
       if (module.isEmpty || module.length > maxWasmModuleBytes) {
         throw const FormatException('Invalid WebAssembly module size.');
       }
-      _worker.start(module, hasHostCall: hostCall != null);
+      _worker.start(module, compileCanvas: compileCanvas && hostCall == null);
     });
   }
 

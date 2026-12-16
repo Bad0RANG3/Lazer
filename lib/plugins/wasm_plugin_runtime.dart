@@ -17,6 +17,7 @@ class WasmPluginRuntime implements PluginRuntime {
     required Uint8List moduleBytes,
     this.timeout = const Duration(seconds: 3),
     this.startupTimeout = const Duration(seconds: 10),
+    this.compileCanvas = false,
     this.hostBridge,
   }) : _module = _copyModule(moduleBytes);
 
@@ -35,6 +36,7 @@ class WasmPluginRuntime implements PluginRuntime {
 
   /// Backs the module's optional `lazer.host_call` import.
   final PluginHostBridge? hostBridge;
+  final bool compileCanvas;
 
   Uint8List? _module;
   final WasmExecutor _engine = WasmExecutor();
@@ -59,7 +61,8 @@ class WasmPluginRuntime implements PluginRuntime {
       await Future.wait<void>([
         if (bridge != null && (bridge is! LuaPluginHostBridge || wasmDeclaresImports(module)))
           bridge.start(),
-        _engine.start(module, startupTimeout, hostCall: bridge?.call),
+        _engine.start(module, startupTimeout,
+            hostCall: bridge?.call, compileCanvas: compileCanvas),
       ], eagerError: true);
       if (_closed) throw _stopped;
     } catch (_) {

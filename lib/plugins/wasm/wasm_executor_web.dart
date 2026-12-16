@@ -38,7 +38,7 @@ final class WasmWorker {
 
   Future<void> get settled => _stopped.future;
 
-  void start(Uint8List module, {required bool hasHostCall}) {
+  void start(Uint8List module, {required bool compileCanvas}) {
     // Validate the exact private bytes we transfer. Browser reflection does not
     // expose a memory's declared maximum or portable function result types.
     final copy = Uint8List.fromList(module);

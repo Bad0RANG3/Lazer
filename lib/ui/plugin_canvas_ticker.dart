@@ -18,14 +18,15 @@ class PluginCanvasFrameScheduler {
       _nextFrame = elapsed;
     }
 
-    final Duration? nextFrame = _nextFrame;
-    if (nextFrame != null && elapsed < nextFrame) return false;
-
-    final int intervalMicros = (Duration.microsecondsPerSecond / nextFps)
-        .round();
-    _nextFrame =
-        elapsed +
-        Duration(microseconds: intervalMicros < 1 ? 1 : intervalMicros);
+    final due = _nextFrame ?? elapsed;
+    // A small variation in vsync timestamps should not skip a whole refresh
+    // when the selected cap matches the display rate.
+    if ((due - elapsed).inMicroseconds > 250) return false;
+    final interval = Duration(
+      microseconds: (Duration.microsecondsPerSecond / nextFps).round(),
+    );
+    // Keep fractional refresh intervals across ticks, but discard a backlog.
+    _nextFrame = (elapsed - due >= interval ? elapsed : due) + interval;
     return true;
   }
 

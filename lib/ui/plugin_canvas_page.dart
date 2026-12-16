@@ -211,6 +211,11 @@ class _PluginCanvasState extends State<PluginCanvasPage>
   Future<void> eventTail = Future<void>.value();
   int pendingEvents = 0;
   bool busy = false;
+  bool _frameScheduled = false;
+  Duration? _positionAnchor;
+  Duration _positionAnchorClock = Duration.zero;
+  Duration? _lastObservedPosition;
+  Duration _lastObservationClock = Duration.zero;
   int renderedEpoch = -1;
   String? trackId, pickedText, error;
   Map view = const {};
@@ -220,8 +225,6 @@ class _PluginCanvasState extends State<PluginCanvasPage>
   Future<void>? loadingTextures;
   Map<String, String> fontFamilies = const {};
   int _requestGeneration = 0;
-  int _pendingHostRequests = 0;
-  bool _detachedActionRunning = false;
   bool get mobile =>
       defaultTargetPlatform == TargetPlatform.android ||
       defaultTargetPlatform == TargetPlatform.iOS;
@@ -236,10 +239,9 @@ class _PluginCanvasState extends State<PluginCanvasPage>
   void initState() {
     super.initState();
     ticker = createTicker((elapsed) {
-      if (!busy &&
-          view['animate'] == true &&
+      if (view['animate'] == true &&
           frameScheduler.shouldDispatch(elapsed, player.pluginCanvasFps)) {
-        unawaited(_event('frame'));
+        _queueFrame();
       }
     });
     WidgetsBinding.instance.addObserver(this);
@@ -261,6 +263,7 @@ class _PluginCanvasState extends State<PluginCanvasPage>
   void _trackChanged() {
     if (trackId == player.current?.id) return;
     trackId = player.current?.id;
+    _resetPositionClock();
     pickedText = null;
     actionQueue.clear();
     frameScheduler.reset();
@@ -305,9 +308,53 @@ class _PluginCanvasState extends State<PluginCanvasPage>
     }
   }
 
+  static const _maxPrediction = Duration(milliseconds: 300);
+
+  void _resetPositionClock() {
+    _positionAnchor = null;
+    _lastObservedPosition = null;
+  }
+
+  Duration _framePosition() {
+    final observed = player.precisePosition;
+    if (!player.playing || !player.audioReady || player.seekInFlight) {
+      _resetPositionClock();
+      return observed;
+    }
+    final now = clock.elapsed;
+    final previous = _lastObservedPosition;
+    if (observed != previous) {
+      _lastObservedPosition = observed;
+      _lastObservationClock = now;
+      final anchor = _positionAnchor;
+      if (anchor == null ||
+          previous == null ||
+          observed < previous ||
+          (observed - anchor - (now - _positionAnchorClock)).abs() >
+              const Duration(milliseconds: 80)) {
+        _positionAnchor = observed;
+        _positionAnchorClock = now;
+      }
+    }
+    // Hold the prediction when the decoder stalls. Reanchoring to the same
+    // stale sample on every timeout would repeatedly rewind the chart.
+    final limit = _lastObservationClock + _maxPrediction;
+    final projected =
+        _positionAnchor! + ((now > limit ? limit : now) - _positionAnchorClock);
+    final duration = player.current?.duration;
+    if (duration == null || duration <= Duration.zero) return projected;
+    return Duration(
+      microseconds: projected.inMicroseconds.clamp(0, duration.inMicroseconds),
+    );
+  }
+
   Future<void> _event(String event, {String? action}) {
     final epoch = eventEpoch.value;
     if (!current(epoch)) return Future<void>.value();
+    if (event == 'frame') {
+      _queueFrame();
+      return Future<void>.value();
+    }
     pendingEvents++;
     busy = true;
     final scheduled = eventTail.then(
@@ -318,6 +365,24 @@ class _PluginCanvasState extends State<PluginCanvasPage>
       pendingEvents--;
       if (pendingEvents == 0) busy = false;
     });
+  }
+
+  void _queueFrame() {
+    final epoch = eventEpoch.value;
+    if (_frameScheduled || !current(epoch) || view['animate'] != true) return;
+    // One pending tick is enough. Read audio and input when the worker is
+    // ready, so a slow frame cannot build up a backlog of stale positions.
+    _frameScheduled = true;
+    final scheduled = eventTail.then<void>((_) async {
+      _frameScheduled = false;
+      if (current(epoch) &&
+          error == null &&
+          view['animate'] == true &&
+          pendingEvents == 0) {
+        await _runEvent('frame', epoch: epoch);
+      }
+    });
+    eventTail = scheduled.then<void>((_) {}, onError: (_, _) {});
   }
 
   Future<void> _runEvent(
@@ -363,18 +428,21 @@ class _PluginCanvasState extends State<PluginCanvasPage>
         if (!current(epoch)) return;
       }
       for (int step = 0; step < 24; step++) {
-        final position = player.precisePosition;
+        final position = _framePosition();
         final elapsed = clock.elapsed;
         final result = await _invoke('page_event', {
           ...data,
           'page': widget.page.id,
           'gpuBatchVersion': 1,
+          if (PluginCanvasPixels.useGpuFastPath) 'packedSpriteVersion': 1,
           'position': position.inMilliseconds,
           'positionUs': position.inMicroseconds,
           'time': elapsed.inMilliseconds,
           'timeUs': elapsed.inMicroseconds,
           'rasterScale': ?canvasRasterScale,
           if (images.isEmpty) 'includeAssets': true,
+          if (event == 'action' && player.audioEngine is AnalysisSampleSource)
+            'canSampleAudio': true,
           'playing': player.playing,
           'buffering': player.buffering,
         }, epoch);
@@ -385,14 +453,10 @@ class _PluginCanvasState extends State<PluginCanvasPage>
           );
         }
         if (result['view'] case final Map next) {
-          await eventEpoch.wait(
-            epoch,
-            PluginCanvasPixels.prepare(next['layers']),
-          );
+          await PluginCanvasPixels.prepare(next['layers']);
           if (!current(epoch)) return;
-          await eventEpoch.wait(
-            epoch,
-            (textures ??= PluginCanvasTextures()).prepareGlyphs(next['layers']),
+          await (textures ??= PluginCanvasTextures()).prepareGlyphs(
+            next['layers'],
           );
           if (!current(epoch)) return;
           final supplied = next.remove('assets');
@@ -427,7 +491,6 @@ class _PluginCanvasState extends State<PluginCanvasPage>
           throw const FormatException('Invalid page request');
         }
         final requestGeneration = _requestGeneration;
-        _pendingHostRequests++;
         data = {'event': 'reply', 'tag': request['tag']};
         try {
           data['value'] = await _request(
@@ -437,8 +500,6 @@ class _PluginCanvasState extends State<PluginCanvasPage>
           );
         } catch (e) {
           data['error'] = e.toString();
-        } finally {
-          _pendingHostRequests--;
         }
         if (requestGeneration != _requestGeneration || !current(epoch)) {
           return;
@@ -453,7 +514,7 @@ class _PluginCanvasState extends State<PluginCanvasPage>
         setState(() => error = e.toString());
       }
     } finally {
-      if (current(epoch)) {
+      if (event != 'frame' && current(epoch)) {
         _drainAction();
       }
     }
@@ -524,14 +585,21 @@ class _PluginCanvasState extends State<PluginCanvasPage>
           ),
         );
       case 'playback':
-        if (r['playing'] == false) player.pause();
+        if (r['playing'] == false) {
+          player.pause();
+          _resetPositionClock();
+        }
         if (r['seek'] case final int pos) {
+          _resetPositionClock();
           await eventEpoch.wait(
             epoch,
             player.seekTo(Duration(milliseconds: math.max(0, pos))),
           );
         }
-        if (current(epoch) && r['playing'] == true) player.play();
+        if (current(epoch) && r['playing'] == true) {
+          player.play();
+          _resetPositionClock();
+        }
         return null;
       case 'lyrics':
         await eventEpoch.wait(epoch, player.ensureCurrentLyrics());
@@ -560,7 +628,7 @@ class _PluginCanvasState extends State<PluginCanvasPage>
         if (batch.isNotEmpty) await _chunk('lyrics', batch, epoch);
         return null;
       case 'audioLevels':
-        return _audioLevels(epoch, r['duration']);
+        return _audioLevels(epoch, r['duration'], optional: r['optional'] == true);
       case 'pickText':
         pickedText = null;
         final raw = r['extensions'] ?? [r['extension']];
@@ -655,7 +723,11 @@ class _PluginCanvasState extends State<PluginCanvasPage>
   }
 
   /// Windowed levels from the current output. Raw audio stays in the player.
-  Future<List<List<num>>> _audioLevels(int epoch, Object? duration) async {
+  Future<List<List<num>>> _audioLevels(
+    int epoch,
+    Object? duration, {
+    required bool optional,
+  }) async {
     final engine = player.audioEngine;
     if (engine is! AnalysisSampleSource) {
       throw const FormatException('Audio analysis unavailable');
@@ -665,10 +737,20 @@ class _PluginCanvasState extends State<PluginCanvasPage>
     final buffer = Float32List(2048);
     final samples = <List<num>>[];
     final start = clock.elapsedMilliseconds;
+    final end = player.current?.duration.inMilliseconds ?? 0;
+    var lastSample = start;
     int last = -1;
     while (current(epoch) &&
         clock.elapsedMilliseconds - start < target + 5500) {
       final ms = player.precisePosition.inMilliseconds;
+      // Optional beat analysis can fall back to the loaded lyrics. Stop if
+      // the output stalls, playback pauses or this track is about to end.
+      if (optional &&
+          (!player.playing ||
+              clock.elapsedMilliseconds - lastSample >= 1500 ||
+              (end > 0 && ms >= end - 250))) {
+        break;
+      }
       if (player.playing && ms != last) {
         final n = tap.readAnalysisSamples(buffer),
             rate = tap.analysisSampleRate;
@@ -689,6 +771,7 @@ class _PluginCanvasState extends State<PluginCanvasPage>
             samples.clear();
           }
           samples.add([stamp, math.sqrt(energy / n), flux / n]);
+          lastSample = clock.elapsedMilliseconds;
           last = ms;
           if (stamp - samples.first.first >= target) break;
         }
@@ -710,7 +793,7 @@ class _PluginCanvasState extends State<PluginCanvasPage>
       if (event.first == 'move') return;
       input.removeAt(0);
     }
-    input.add([...event, player.precisePosition.inMilliseconds]);
+    input.add([...event, _framePosition().inMilliseconds]);
   }
 
   void _action(String id) {
@@ -720,11 +803,7 @@ class _PluginCanvasState extends State<PluginCanvasPage>
       _requestGeneration++;
     }
     actionQueue.add(id);
-    if (!busy) {
-      _drainAction();
-    } else if (_pendingHostRequests > 0) {
-      _drainConcurrentAction();
-    }
+    _drainAction();
   }
 
   void _drainAction() {
@@ -733,30 +812,6 @@ class _PluginCanvasState extends State<PluginCanvasPage>
     if (action != null) {
       unawaited(_event('action', action: action));
     }
-  }
-
-  void _drainConcurrentAction() {
-    if (_detachedActionRunning ||
-        _pendingHostRequests == 0 ||
-        !current(eventEpoch.value)) {
-      return;
-    }
-    final action = actionQueue.take();
-    if (action == null) return;
-    _detachedActionRunning = true;
-    final epoch = eventEpoch.value;
-    pendingEvents++;
-    busy = true;
-    unawaited(
-      _runEvent('action', action: action, epoch: epoch).whenComplete(() {
-        pendingEvents--;
-        _detachedActionRunning = false;
-        if (pendingEvents == 0) busy = false;
-        if (!actionQueue.isEmpty && _pendingHostRequests > 0) {
-          _drainConcurrentAction();
-        }
-      }),
-    );
   }
 
   @override

@@ -103,6 +103,10 @@ lazer_install_native_audio("${INSTALL_BUNDLE_LIB_DIR}")
 install(TARGETS lazer-output-samples RUNTIME DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
+if(CMAKE_GENERATOR_PLATFORM STREQUAL "x64")
+  add_subdirectory(wasm)
+endif()
+
 # Copy the native assets provided by the build.dart from all packages.
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/windows/")
 install(DIRECTORY "${NATIVE_ASSETS_DIR}"

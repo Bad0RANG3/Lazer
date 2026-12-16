@@ -52,6 +52,7 @@ class PluginCanvasWorker {
 
     final runtime = WasmPluginRuntime(
       moduleBytes: module,
+      compileCanvas: true,
       timeout: const Duration(seconds: 15),
       startupTimeout: const Duration(seconds: 15),
     );

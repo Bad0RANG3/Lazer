@@ -249,10 +249,27 @@ class PluginPixelLayer extends StatefulWidget {
 }
 
 class _PluginPixelLayerState extends State<PluginPixelLayer> {
+  ui.Image? _backdrop;
+  _CompositePainter? _recordedPainter;
+  Size? _recordedSize;
+  int _generation = 0;
+
+  void _clearBackdrop() {
+    _generation++;
+    _recordedPainter = null;
+    _recordedSize = null;
+    _backdrop?.dispose();
+    _backdrop = null;
+  }
+
   @override
   void didUpdateWidget(PluginPixelLayer oldWidget) {
     super.didUpdateWidget(oldWidget);
     final old = oldWidget.painter, next = widget.painter;
+    if (_recordedPainter != null &&
+        (next is! _CompositePainter || next.shouldRepaint(_recordedPainter!))) {
+      _clearBackdrop();
+    }
     if (!kIsWeb || old == null || identical(old, next)) return;
     if (next != null &&
         next.runtimeType == old.runtimeType &&
@@ -271,12 +288,74 @@ class _PluginPixelLayerState extends State<PluginPixelLayer> {
 
   @override
   void dispose() {
+    _clearBackdrop();
     _retire(widget.painter);
     super.dispose();
   }
 
+  // A single full-screen composite contains many texture samples. A repaint
+  // boundary retains the display list, but the GPU may still replay it.
+  Future<void> _cacheBackdrop(_CompositePainter painter, Size size) async {
+    _clearBackdrop();
+    _recordedSize = size;
+    _recordedPainter = painter;
+    final generation = _generation;
+    final scale = painter.rasterScale;
+    if (!scale.isFinite || scale <= 0 || !size.isFinite || size.isEmpty) return;
+    final width = (size.width * scale).ceil();
+    final height = (size.height * scale).ceil();
+    if (width > 8192 || height > 8192 || width * height > 8 * 1024 * 1024) {
+      return;
+    }
+    // Let an in-progress resize or transition invalidate this request first.
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    if (!mounted || generation != _generation) return;
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)..scale(scale);
+    painter.paint(canvas, size);
+    final picture = recorder.endRecording();
+    try {
+      final result = await picture.toImage(width, height);
+      if (!mounted || generation != _generation) {
+        result.dispose();
+        return;
+      }
+      setState(() => _backdrop = result);
+    } catch (_) {
+      // Continue painting the live shader when an offscreen image is unavailable.
+    } finally {
+      picture.dispose();
+    }
+  }
+
   @override
-  Widget build(BuildContext context) => CustomPaint(painter: widget.painter);
+  Widget build(BuildContext context) {
+    final painter = widget.painter;
+    if (PluginCanvasPixels.useGpuFastPath &&
+        painter is _CompositePainter &&
+        painter.opacity == 1) {
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          if (_recordedSize != constraints.biggest) {
+            _cacheBackdrop(painter, constraints.biggest);
+          }
+          final image = _backdrop;
+          if (image == null) return CustomPaint(painter: painter);
+          return RawImage(
+            image: image,
+            alignment: Alignment.topLeft,
+            scale: painter.rasterScale,
+            fit: BoxFit.none,
+            filterQuality: FilterQuality.none,
+          );
+        },
+      );
+    }
+    return CustomPaint(
+      painter: painter,
+      isComplex: PluginCanvasPixels.useGpuFastPath && painter is _MaskPainter,
+    );
+  }
 }
 
 abstract class PluginSamplePainter extends PluginPixelPainter {

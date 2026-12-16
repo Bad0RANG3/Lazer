@@ -1,6 +1,6 @@
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../widgets/artwork_image.dart';
@@ -97,8 +97,22 @@ class _SceneLayerCacheEntry {
 class _SceneLayerCache {
   final _entries = <int, _SceneLayerCacheEntry>{};
   final _active = <int>{};
+  final _spriteBuffers = <int, PluginSpritePaintBuffer>{};
+  final _activeSpriteBuffers = <int>{};
+  int _generation = 0;
 
-  void begin() => _active.clear();
+  void begin() {
+    _generation++;
+    _active.clear();
+    _activeSpriteBuffers.clear();
+  }
+
+  int get generation => _generation;
+
+  PluginSpritePaintBuffer spriteBuffer(int key) {
+    _activeSpriteBuffers.add(key);
+    return _spriteBuffers.putIfAbsent(key, PluginSpritePaintBuffer.new);
+  }
 
   Widget? lookup({
     required int index,
@@ -159,6 +173,29 @@ class _SceneLayerCache {
 
   void end() {
     _entries.removeWhere((index, _) => !_active.contains(index));
+    final retired = <PluginSpritePaintBuffer>[];
+    _spriteBuffers.removeWhere((key, buffer) {
+      if (_activeSpriteBuffers.contains(key)) return false;
+      retired.add(buffer);
+      return true;
+    });
+    if (retired.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        for (final buffer in retired) {
+          buffer.dispose();
+        }
+      });
+    }
+  }
+
+  void dispose() {
+    for (final buffer in _spriteBuffers.values) {
+      buffer.dispose();
+    }
+    _entries.clear();
+    _active.clear();
+    _spriteBuffers.clear();
+    _activeSpriteBuffers.clear();
   }
 }
 
@@ -297,7 +334,14 @@ class PluginCanvasScene extends StatefulWidget {
     );
   }
 
-  PluginSpritePainter? _sprites(List v) {
+  static int _spriteBufferKey(int layerIndex, int childIndex) =>
+      (layerIndex << 10) | (childIndex + 1);
+
+  PluginSpritePainter? _sprites(
+    List v, {
+    PluginSpritePaintBuffer? buffer,
+    int? frameToken,
+  }) {
     final sampled = PluginCanvasPixels.usesSpriteSamples(v);
     final directMsaa =
         v.length == 6 && v[5] == 'msaa4' ||
@@ -320,7 +364,9 @@ class PluginCanvasScene extends StatefulWidget {
           )];
     final image =
         resolved ?? (textureName == null ? null : textures[textureName]);
-    if (image == null || v[3] is! List) return null;
+    if (image == null) return null;
+    final quads = PluginSpritePainter.decodeQuads(v[3]);
+    if (quads == null) return null;
     final format = resolved == null ? rawFormat : null;
     PluginSpriteTileLayout? tiles;
     if (v.length >= 5 && resolved == null) {
@@ -336,7 +382,7 @@ class PluginCanvasScene extends StatefulWidget {
     }
     return PluginSpritePainter(
       image,
-      v[3] as List,
+      quads,
       v[2] == 'add' ? BlendMode.plus : BlendMode.srcOver,
       vertexGrid,
       format is int ? format : null,
@@ -347,15 +393,31 @@ class PluginCanvasScene extends StatefulWidget {
       sampled && v.length >= 6 ? rasterScale : 0,
       sampled,
       v.length == 7,
+      buffer,
+      frameToken,
     );
   }
 
-  PluginSpriteBatchPainter? _gpuBatch(List v) {
+  PluginSpriteBatchPainter? _gpuBatch(
+    List v,
+    int layerIndex,
+    _SceneLayerCache cache,
+  ) {
     final layers = PluginCanvasPixels.gpuBatchLayers(v);
     if (layers.isEmpty) return null;
     final painters = <PluginSpritePainter>[];
-    for (final layer in layers) {
-      if (_sprites(layer) case final painter?) painters.add(painter);
+    for (var childIndex = 0; childIndex < layers.length; childIndex++) {
+      final layer = layers[childIndex];
+      if (_sprites(
+            layer,
+            buffer: cache.spriteBuffer(
+              _spriteBufferKey(layerIndex, childIndex),
+            ),
+            frameToken: cache.generation,
+          )
+          case final painter?) {
+        painters.add(painter);
+      }
     }
     return painters.isEmpty ? null : PluginSpriteBatchPainter(painters);
   }
@@ -392,7 +454,11 @@ class PluginCanvasScene extends StatefulWidget {
     return source;
   }
 
-  List<PluginSpriteBatchPainter> _gpuBatchRuns(List v) {
+  List<PluginSpriteBatchPainter> _gpuBatchRuns(
+    List v,
+    int layerIndex,
+    _SceneLayerCache cache,
+  ) {
     final result = <PluginSpriteBatchPainter>[];
     var group = <PluginSpritePainter>[];
     bool? sampled;
@@ -402,8 +468,13 @@ class PluginCanvasScene extends StatefulWidget {
       group = [];
     }
 
-    for (final layer in PluginCanvasPixels.gpuBatchLayers(v)) {
-      final painter = _sprites(layer);
+    final layers = PluginCanvasPixels.gpuBatchLayers(v);
+    for (var childIndex = 0; childIndex < layers.length; childIndex++) {
+      final painter = _sprites(
+        layers[childIndex],
+        buffer: cache.spriteBuffer(_spriteBufferKey(layerIndex, childIndex)),
+        frameToken: cache.generation,
+      );
       if (painter == null) continue;
       if (sampled != null && sampled != painter.isSampled) flush();
       sampled = painter.isSampled;
@@ -411,6 +482,16 @@ class PluginCanvasScene extends StatefulWidget {
     }
     flush();
     return result;
+  }
+
+  Widget _dynamicSpriteLayer(PluginSamplePainter painter) {
+    final child = kIsWeb
+        ? CustomPaint(
+            willChange: true,
+            child: PluginPixelLayer(painter: painter),
+          )
+        : CustomPaint(painter: painter, willChange: true);
+    return Positioned.fill(child: IgnorePointer(child: child));
   }
 
   PluginRingPainter? _ring(List v) {
@@ -435,8 +516,10 @@ class PluginCanvasScene extends StatefulWidget {
 
   PluginSpritePainter? _sampledArtwork(
     List layer,
-    PluginArtworkSource? source,
-  ) {
+    PluginArtworkSource? source, {
+    PluginSpritePaintBuffer? buffer,
+    int? frameToken,
+  }) {
     final program = PluginCanvasPixels.spritePlanes;
     if (source == null ||
         program == null ||
@@ -477,6 +560,8 @@ class PluginCanvasScene extends StatefulWidget {
       rasterScale,
       true,
       true,
+      buffer,
+      frameToken,
     );
   }
 
@@ -574,18 +659,18 @@ class PluginCanvasScene extends StatefulWidget {
       );
     }
     if (v[0] == 'sprites') {
-      final painter = _sprites(v);
-      if (painter == null) return null;
-      return Positioned.fill(
-        child: IgnorePointer(child: PluginPixelLayer(painter: painter)),
+      final painter = _sprites(
+        v,
+        buffer: cache.spriteBuffer(_spriteBufferKey(index, 0)),
+        frameToken: cache.generation,
       );
+      if (painter == null) return null;
+      return _dynamicSpriteLayer(painter);
     }
     if (v[0] == 'gpuBatch') {
-      final painter = _gpuBatch(v);
+      final painter = _gpuBatch(v, index, cache);
       if (painter == null) return null;
-      return Positioned.fill(
-        child: IgnorePointer(child: PluginPixelLayer(painter: painter)),
-      );
+      return _dynamicSpriteLayer(painter);
     }
     if (v[0] == 'mesh') {
       return Positioned.fill(child: IgnorePointer(child: mesh));
@@ -824,7 +909,15 @@ class PluginCanvasScene extends StatefulWidget {
           v[0] == 'artwork' &&
           v[8] == 'sampled' &&
           _canLoadArtwork) {
-        if (_sampledArtwork(v, source) case final painter?) runs.add(painter);
+        if (_sampledArtwork(
+              v,
+              source,
+              buffer: cache.spriteBuffer(_spriteBufferKey(layerIndex, 0)),
+              frameToken: cache.generation,
+            )
+            case final painter?) {
+          runs.add(painter);
+        }
         continue;
       }
       if (v.length == 4 &&
@@ -843,20 +936,23 @@ class PluginCanvasScene extends StatefulWidget {
         continue;
       }
       if (PluginCanvasPixels.usesSpriteSamples(v)) {
-        if (_sprites(v) case final painter?) runs.add(painter);
+        if (_sprites(
+              v,
+              buffer: cache.spriteBuffer(_spriteBufferKey(layerIndex, 0)),
+              frameToken: cache.generation,
+            )
+            case final painter?) {
+          runs.add(painter);
+        }
         continue;
       }
       if (v[0] == 'gpuBatch') {
-        for (final painter in _gpuBatchRuns(v)) {
+        for (final painter in _gpuBatchRuns(v, layerIndex, cache)) {
           if (painter.isSampled) {
             runs.add(painter);
           } else {
             resolveSamples();
-            children.add(
-              Positioned.fill(
-                child: IgnorePointer(child: PluginPixelLayer(painter: painter)),
-              ),
-            );
+            children.add(_dynamicSpriteLayer(painter));
           }
         }
         continue;
@@ -887,4 +983,10 @@ class _PluginCanvasSceneState extends State<PluginCanvasScene> {
 
   @override
   Widget build(BuildContext context) => widget._buildScene(context, _cache);
+
+  @override
+  void dispose() {
+    _cache.dispose();
+    super.dispose();
+  }
 }

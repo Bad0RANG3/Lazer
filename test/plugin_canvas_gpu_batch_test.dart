@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -6,9 +7,25 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lazer_nextgen/ui/plugin_canvas_pixels.dart';
 import 'package:lazer_nextgen/ui/plugin_canvas_scene.dart';
+import 'package:lazer_nextgen/ui/plugin_canvas_sprites.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('packed quads preserve UV, tint and depth across record boundaries', () {
+    final fields = Float32List.fromList(List.generate(40, (i) => i / 64));
+    final packed = 'f32x20:${base64Encode(fields.buffer.asUint8List())}';
+    final quads = PluginSpritePainter.decodeQuads(packed)!;
+    expect(quads, hasLength(2));
+    expect(quads.first.take(12), fields.take(12));
+    expect(quads.first[12], fields.sublist(12, 16));
+    expect(quads.first.sublist(13), fields.sublist(16, 20));
+    expect(quads.last.first, fields[20]);
+    expect(quads.last.last, fields.last);
+    expect(PluginSpritePainter.decodeQuads('f32x20:AA=='), isNull);
+    expect(PluginSpritePainter.decodeQuads('f32x20:!'), isNull);
+    expect(PluginSpritePainter.decodeQuads(quads), same(quads));
+  });
 
   testWidgets('gpu sprite batches preserve mixed sampling and RGBA order', (
     tester,

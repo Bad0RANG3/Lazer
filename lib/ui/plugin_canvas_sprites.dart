@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -21,7 +22,7 @@ class PluginCanvasTextures {
   static const _png = 'data:image/png;base64,';
 
   static String spriteKey(String name, Object format) =>
-      '$name|${jsonEncode(format)}';
+      format is int ? '$name|$format' : '$name|${jsonEncode(format)}';
 
   /// Decode a page's generated glyph masks before publishing its next frame.
   Future<void> prepareGlyphs(Object? layers) async {
@@ -114,10 +115,15 @@ class PluginCanvasTextures {
 
     try {
       for (final layer in _spriteLayers(layers)) {
-        if (PluginCanvasPixels.isSpriteCoverageLayer(layer) ||
-            layer.length < 5 ||
+        if (layer.length < 5 ||
             layer[1] is! String ||
             layer[4] is! int && layer[4] is! List) {
+          continue;
+        }
+        // Resolve the color and coverage planes once for direct GPU draws.
+        // Tiled HUD layouts retain their own UV and trimming rules.
+        if (PluginCanvasPixels.isSpriteCoverageLayer(layer) &&
+            layer[4] is! int) {
           continue;
         }
         final name = layer[1] as String;
@@ -599,6 +605,232 @@ class PluginSpriteTileLayout {
   }
 }
 
+// Project a textured unit square in homogeneous coordinates. In particular,
+// a billboard crossing the camera must be clipped before perspective division.
+void _drawProjectedSprite(
+  Canvas canvas,
+  ui.Image image,
+  Rect source,
+  List q,
+  int color,
+  BlendMode blend, [
+  ui.FragmentShader? packed,
+]) {
+  final w0 = 1.0 / q[13], w1 = 1.0 / q[14], w3 = 1.0 / q[16];
+  final x = q[4] * w0, y = q[5] * w0;
+  final matrix = Float64List.fromList([
+    q[6] * w1 - x,
+    q[7] * w1 - y,
+    0,
+    w1 - w0,
+    q[10] * w3 - x,
+    q[11] * w3 - y,
+    0,
+    w3 - w0,
+    0,
+    0,
+    1,
+    0,
+    x,
+    y,
+    0,
+    w0,
+  ]);
+  final paint = Paint()
+    ..filterQuality = FilterQuality.low
+    ..isAntiAlias = false
+    ..blendMode = blend
+    ..colorFilter = ColorFilter.mode(Color(color), BlendMode.modulate);
+  canvas.save();
+  canvas.transform(matrix);
+  if (packed == null) {
+    canvas.drawImageRect(image, source, const Rect.fromLTWH(0, 0, 1, 1), paint);
+  } else {
+    canvas.scale(1 / source.width, 1 / source.height);
+    canvas.translate(-source.left, -source.top);
+    canvas.drawRect(source, paint..shader = packed);
+  }
+  canvas.restore();
+}
+
+class PluginSpritePaintBuffer {
+  final positions = <double>[];
+  final uv = <double>[];
+  final colors = <int>[];
+  final indices = <int>[];
+  final paint = Paint()..isAntiAlias = false;
+  ui.Image? _shaderImage;
+  ui.ImageShader? _shader;
+  Float32List _xy = Float32List(0);
+  Float32List _uv = Float32List(0);
+  Int32List _colors = Int32List(0);
+  Uint16List _indices = Uint16List(0);
+
+  void _reservePacked(int count) {
+    if (_colors.length < count * 4) {
+      final capacity = 1 << (count - 1).bitLength;
+      _xy = Float32List(capacity * 8);
+      _uv = Float32List(capacity * 8);
+      _colors = Int32List(capacity * 4);
+      _indices = Uint16List(capacity * 6);
+    }
+  }
+
+  int _appendPacked(Canvas canvas, PluginSpritePainter painter, int drawn) {
+    final image = painter.image, grid = painter.grid;
+    final quads = painter.quads as _PackedSpriteQuads;
+    final data = quads.fields;
+    final width = image.width, height = image.height;
+    final diagonal = painter.topLeftDiagonal ? 0 : 1;
+    for (
+      var start = 0;
+      start < data.length;
+      start += _PackedSpriteQuads.stride
+    ) {
+      final x = data[start], y = data[start + 1];
+      final right = x + data[start + 2], bottom = y + data[start + 3];
+      if (!(x >= 0 &&
+          y >= 0 &&
+          x < right &&
+          y < bottom &&
+          right <= width &&
+          bottom <= height)) {
+        continue;
+      }
+      final offset = drawn * 8;
+      var valid = true;
+      var behind = true;
+      var crossesCamera = false;
+      for (var i = 0; i < 4; i++) {
+        final weight = data[start + 16 + i];
+        final channel = data[start + 12 + i];
+        final px = data[start + 4 + i * 2], py = data[start + 5 + i * 2];
+        if (!(weight.abs() >= .00001 &&
+            weight.abs() <= 10000 &&
+            channel >= 0 &&
+            channel <= 1 &&
+            px.abs() <= 65536 &&
+            py.abs() <= 65536)) {
+          valid = false;
+          break;
+        }
+        if (weight > 0) behind = false;
+        if (weight < 0) crossesCamera = true;
+        final index = offset + i * 2;
+        _xy[index] = grid > 0 ? (px * grid).round() / grid : px;
+        _xy[index + 1] = grid > 0 ? (py * grid).round() / grid : py;
+        _uv[index] = i == 0 || i == 3 ? x : right;
+        _uv[index + 1] = i < 2 ? y : bottom;
+      }
+      if (!valid || behind) continue;
+      final tint =
+          ((data[start + 15] * 255).round() << 24) |
+          ((data[start + 12] * 255).round() << 16) |
+          ((data[start + 13] * 255).round() << 8) |
+          (data[start + 14] * 255).round();
+      if (tint >>> 24 == 0) continue;
+      if (crossesCamera) {
+        _flushPacked(canvas, image, painter.blend, drawn);
+        drawn = 0;
+        _drawProjectedSprite(
+          canvas,
+          image,
+          Rect.fromLTRB(x, y, right, bottom),
+          quads[start ~/ _PackedSpriteQuads.stride],
+          tint,
+          painter.blend,
+        );
+        continue;
+      }
+      final vertex = drawn * 4, index = drawn * 6;
+      _colors.fillRange(vertex, vertex + 4, tint);
+      _indices[index] = vertex + diagonal;
+      _indices[index + 1] = vertex + diagonal + 1;
+      _indices[index + 2] = vertex + diagonal + 2;
+      _indices[index + 3] = vertex + diagonal;
+      _indices[index + 4] = vertex + diagonal + 2;
+      _indices[index + 5] = vertex + 3 - 3 * diagonal;
+      drawn++;
+    }
+    return drawn;
+  }
+
+  void _flushPacked(Canvas canvas, ui.Image image, BlendMode blend, int drawn) {
+    if (drawn == 0) return;
+    final mesh = ui.Vertices.raw(
+      ui.VertexMode.triangles,
+      Float32List.sublistView(_xy, 0, drawn * 8),
+      textureCoordinates: Float32List.sublistView(_uv, 0, drawn * 8),
+      colors: Int32List.sublistView(_colors, 0, drawn * 4),
+      indices: Uint16List.sublistView(_indices, 0, drawn * 6),
+    );
+    canvas.drawVertices(
+      mesh,
+      BlendMode.modulate,
+      paint
+        ..shader = shaderFor(image)
+        ..blendMode = blend,
+    );
+    mesh.dispose();
+  }
+
+  ui.ImageShader shaderFor(ui.Image image) {
+    if (!identical(_shaderImage, image)) {
+      final next = ui.ImageShader(
+        image,
+        TileMode.clamp,
+        TileMode.clamp,
+        PluginSpritePainter._identity,
+        filterQuality: FilterQuality.low,
+      );
+      _shader?.dispose();
+      _shaderImage = image;
+      _shader = next;
+    }
+    return _shader!;
+  }
+
+  void clearGeometry() {
+    positions.clear();
+    uv.clear();
+    colors.clear();
+    indices.clear();
+  }
+
+  void dispose() {
+    paint.shader = null;
+    _shader?.dispose();
+    _shader = null;
+    _shaderImage = null;
+    clearGeometry();
+  }
+}
+
+/// Keep the transferred float buffer intact for direct vertex upload. Only
+/// legacy painters that need individual quads materialize the list form.
+class _PackedSpriteQuads extends ListBase<List<Object>> {
+  _PackedSpriteQuads(this.fields);
+  static const stride = 20;
+  final Float32List fields;
+
+  @override
+  int get length => fields.length ~/ stride;
+  @override
+  set length(int value) => throw UnsupportedError('Fixed sprite buffer');
+  @override
+  void operator []=(int index, List<Object> value) =>
+      throw UnsupportedError('Fixed sprite buffer');
+  @override
+  List<Object> operator [](int index) {
+    final start = index * stride;
+    return [
+      for (var i = 0; i < 12; i++) fields[start + i],
+      Float32List.sublistView(fields, start + 12, start + 16),
+      for (var i = 16; i < stride; i++) fields[start + i],
+    ];
+  }
+}
+
 /// Pixel-space atlas coordinates, clockwise screen vertices starting at the
 /// upper left. Two triangles use the same diagonal throughout the draw list.
 class PluginSpritePainter extends PluginSamplePainter {
@@ -613,7 +845,9 @@ class PluginSpritePainter extends PluginSamplePainter {
     this.coverageScale = 0,
     this.sampleQuads = false,
     this.topLeftDiagonal = false,
-  ]);
+    this.buffer,
+    this.frameToken,
+  ]) : _quadsSignature = frameToken == null ? _spriteQuadsSignature(quads) : 0;
   final ui.Image image;
   final List quads;
   final BlendMode blend;
@@ -624,7 +858,33 @@ class PluginSpritePainter extends PluginSamplePainter {
   final double coverageScale;
   final bool sampleQuads;
   final bool topLeftDiagonal;
+  PluginSpritePaintBuffer? buffer;
+  final int? frameToken;
+  final int _quadsSignature;
   static final _identity = Matrix4.identity().storage;
+
+  // Packed sprite v1 carries an atlas rect, four XY pairs, RGBA and four
+  // projection weights per quad. Use the same validation as JSON geometry.
+  static List? decodeQuads(Object? data) {
+    if (data is List) return data;
+    const prefix = 'f32x20:';
+    const stride = _PackedSpriteQuads.stride;
+    const maxBytes = 2048 * stride * Float32List.bytesPerElement;
+    if (data is! String ||
+        !data.startsWith(prefix) ||
+        data.length > prefix.length + ((maxBytes + 2) ~/ 3) * 4 ||
+        Endian.host != Endian.little) {
+      return null;
+    }
+    final Uint8List bytes;
+    try {
+      bytes = base64.decoder.convert(data, prefix.length);
+    } on FormatException {
+      return null;
+    }
+    if (bytes.isEmpty || bytes.length % (stride * 4) != 0) return null;
+    return _PackedSpriteQuads(Float32List.sublistView(bytes));
+  }
 
   bool get isSampled => sampleQuads && coverageScale > 0 && program != null;
 
@@ -659,11 +919,27 @@ class PluginSpritePainter extends PluginSamplePainter {
     return bounds;
   }
 
+  bool get _directPacked =>
+      quads is _PackedSpriteQuads &&
+      program == null &&
+      !sampleQuads &&
+      PluginCanvasPixels.useGpuFastPath;
+
   @override
   void paintSamples(Canvas canvas, Size size, {required bool interleaved}) {
     beginDraw();
-    final positions = <double>[], uv = <double>[];
-    final colors = <int>[], indices = <int>[];
+    final scratch = buffer ??= PluginSpritePaintBuffer();
+    if (_directPacked) {
+      scratch._reservePacked(quads.length);
+      final count = scratch._appendPacked(canvas, this, 0);
+      scratch._flushPacked(canvas, image, blend, count);
+      return;
+    }
+    scratch.clearGeometry();
+    final positions = scratch.positions,
+        uv = scratch.uv,
+        colors = scratch.colors,
+        indices = scratch.indices;
     final width = (tiles?.width ?? image.width).toDouble();
     final height = (tiles?.height ?? planeHeight ?? image.height).toDouble();
     const white = (1.0, 1.0, 1.0, 1.0);
@@ -709,22 +985,13 @@ class PluginSpritePainter extends PluginSamplePainter {
         colors: Int32List.fromList(colors),
         indices: Uint16List.fromList(indices),
       );
-      final atlas =
-          packedShader() ??
-          (shader ??= ui.ImageShader(
-            image,
-            TileMode.clamp,
-            TileMode.clamp,
-            _identity,
-            filterQuality: FilterQuality.low,
-          ));
+      final atlas = packedShader() ?? (shader ??= scratch.shaderFor(image));
       canvas.drawVertices(
         geometry,
         BlendMode.modulate,
-        Paint()
+        scratch.paint
           ..shader = atlas
-          ..blendMode = blend
-          ..isAntiAlias = false,
+          ..blendMode = blend,
       );
       geometry.dispose();
       indices.clear();
@@ -764,7 +1031,10 @@ class PluginSpritePainter extends PluginSamplePainter {
             !rgba.every((c) => c is num && c.isFinite && c >= 0 && c <= 1)) {
           continue;
         }
-        if (program == null) {
+        // GPU vertices can carry a distinct color per quad. Updating shader
+        // uniforms for each particle would split a run into hundreds of draws.
+        if (program == null ||
+            (PluginCanvasPixels.useGpuFastPath && q.length == 17)) {
           if (!PluginCanvasPixels.useGpuFastPath) continue;
           packedTint =
               ((rgba[3] * 255).round() << 24) |
@@ -805,50 +1075,19 @@ class PluginSpritePainter extends PluginSamplePainter {
       }
       if (q.length == 17 &&
           (!sampleQuads || coverageScale <= 0 || program == null) &&
-          !PluginCanvasPixels.useGpuFastPath) {
+          (!PluginCanvasPixels.useGpuFastPath ||
+              q.skip(13).any((w) => w < 0))) {
+        if (q.skip(13).every((w) => w < 0)) continue;
         flush();
-        final w0 = 1.0 / q[13], w1 = 1.0 / q[14], w3 = 1.0 / q[16];
-        final x = q[4] * w0, y = q[5] * w0;
-        final matrix = Float64List.fromList([
-          q[6] * w1 - x,
-          q[7] * w1 - y,
-          0,
-          w1 - w0,
-          q[10] * w3 - x,
-          q[11] * w3 - y,
-          0,
-          w3 - w0,
-          0,
-          0,
-          1,
-          0,
-          x,
-          y,
-          0,
-          w0,
-        ]);
-        canvas.save();
-        canvas.transform(matrix);
-        final paint = Paint()
-          ..filterQuality = FilterQuality.low
-          ..isAntiAlias = false
-          ..blendMode = blend
-          ..colorFilter = ColorFilter.mode(Color(color), BlendMode.modulate);
-        final source = Rect.fromLTRB(u, v, r, b);
-        final packed = packedShader();
-        if (packed == null) {
-          canvas.drawImageRect(
-            image,
-            source,
-            const Rect.fromLTWH(0, 0, 1, 1),
-            paint,
-          );
-        } else {
-          canvas.scale(1 / source.width, 1 / source.height);
-          canvas.translate(-u, -v);
-          canvas.drawRect(source, paint..shader = packed);
-        }
-        canvas.restore();
+        _drawProjectedSprite(
+          canvas,
+          image,
+          Rect.fromLTRB(u, v, r, b),
+          q,
+          color,
+          blend,
+          packedShader(),
+        );
         continue;
       }
       final clipToViewport =
@@ -1095,13 +1334,9 @@ class PluginSpritePainter extends PluginSamplePainter {
         }
         continue;
       }
-      if (q.length == 17 && PluginCanvasPixels.useGpuFastPath) {
-        for (var i = 0; i < 4; i++) {
-          final weight = (q[13 + i] as num).toDouble();
-          positions.add(point(4 + i * 2) / weight);
-          positions.add(point(5 + i * 2) / weight);
-        }
-      } else if (q.length == 18) {
+      // XY is already projected into the stage viewport. Reciprocal W is
+      // for perspective interpolation only, never a second projection.
+      if (q.length == 18) {
         final l = q[14] as num,
             t = q[15] as num,
             r = q[16] as num,
@@ -1133,14 +1368,14 @@ class PluginSpritePainter extends PluginSamplePainter {
       ]);
     }
     flush();
-    shader?.dispose();
     variants.values.forEach(finishDraw);
   }
 
   @override
   bool shouldRepaint(PluginSpritePainter old) =>
+      old.frameToken != frameToken ||
       old.image != image ||
-      old.quads != quads ||
+      old._quadsSignature != _quadsSignature ||
       old.blend != blend ||
       old.grid != grid ||
       old.planeHeight != planeHeight ||
@@ -1150,6 +1385,7 @@ class PluginSpritePainter extends PluginSamplePainter {
       old.tiles?.width != tiles?.width ||
       old.tiles?.height != tiles?.height ||
       old.tiles?.edge != tiles?.edge ||
+      old.tiles?.indexRows != tiles?.indexRows ||
       old.program != program;
 }
 
@@ -1196,8 +1432,36 @@ class PluginSpriteBatchPainter extends PluginSamplePainter {
   @override
   void paintSamples(Canvas canvas, Size size, {required bool interleaved}) {
     beginDraw();
-    for (final painter in painters) {
-      painter.paintSamples(canvas, size, interleaved: interleaved);
+    var index = 0;
+    while (index < painters.length) {
+      final painter = painters[index];
+      if (!painter._directPacked) {
+        painter.paintSamples(canvas, size, interleaved: interleaved);
+        index++;
+        continue;
+      }
+      // Different diagonals only affect indices. Keep adjacent runs in their
+      // original order and submit once per texture and blend mode.
+      var end = index + 1;
+      var count = painter.quads.length;
+      while (end < painters.length) {
+        final next = painters[end];
+        if (!next._directPacked ||
+            painter.image != next.image ||
+            painter.blend != next.blend ||
+            count + next.quads.length > 2048) {
+          break;
+        }
+        count += next.quads.length;
+        end++;
+      }
+      final scratch = painter.buffer ??= PluginSpritePaintBuffer();
+      scratch._reservePacked(count);
+      var drawn = 0;
+      while (index < end) {
+        drawn = scratch._appendPacked(canvas, painters[index++], drawn);
+      }
+      scratch._flushPacked(canvas, painter.image, painter.blend, drawn);
     }
   }
 
@@ -1219,6 +1483,8 @@ class PluginSpriteBatchPainter extends PluginSamplePainter {
 
 extension on PluginSpritePainter {
   bool _canMerge(PluginSpritePainter other) =>
+      quads is! _PackedSpriteQuads &&
+      other.quads is! _PackedSpriteQuads &&
       image == other.image &&
       blend == other.blend &&
       grid == other.grid &&
@@ -1229,7 +1495,8 @@ extension on PluginSpritePainter {
       topLeftDiagonal == other.topLeftDiagonal &&
       tiles?.width == other.tiles?.width &&
       tiles?.height == other.tiles?.height &&
-      tiles?.edge == other.tiles?.edge;
+      tiles?.edge == other.tiles?.edge &&
+      tiles?.indexRows == other.tiles?.indexRows;
 
   PluginSpritePainter _withQuads(List next) => PluginSpritePainter(
     image,
@@ -1242,5 +1509,33 @@ extension on PluginSpritePainter {
     coverageScale,
     sampleQuads,
     topLeftDiagonal,
+    buffer,
+    frameToken,
   );
+}
+
+int _spriteSignatureMix(int hash, int value) =>
+    ((hash ^ value) * 0x01000193) & 0x7fffffff;
+
+int _spriteValueSignature(int hash, Object? value, int depth) {
+  if (depth > 2) return _spriteSignatureMix(hash, value.hashCode);
+  if (value is List) {
+    var next = _spriteSignatureMix(hash, 0x51);
+    next = _spriteSignatureMix(next, value.length);
+    final limit = value.length < 2048 ? value.length : 2048;
+    for (var index = 0; index < limit; index++) {
+      next = _spriteValueSignature(next, value[index], depth + 1);
+    }
+    return next;
+  }
+  return _spriteSignatureMix(hash, value?.hashCode ?? 0);
+}
+
+int _spriteQuadsSignature(List quads) {
+  var hash = _spriteSignatureMix(0x811c9dc5, quads.length);
+  final limit = quads.length < 2048 ? quads.length : 2048;
+  for (var index = 0; index < limit; index++) {
+    hash = _spriteValueSignature(hash, quads[index], 0);
+  }
+  return hash;
 }

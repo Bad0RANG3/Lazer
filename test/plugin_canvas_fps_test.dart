@@ -46,6 +46,20 @@ void main() {
     expect(state.pluginCanvasFps, 144);
   });
 
+  test('a 100 Hz display keeps cadence at 100 and 60 FPS caps', () {
+    for (final cap in [100, 60]) {
+      final scheduler = PluginCanvasFrameScheduler();
+      var count = 0;
+      for (var tick = 0; tick < 100; tick++) {
+        final time = Duration(
+          microseconds: tick * 10000 - (tick.isOdd ? 90 : 0),
+        );
+        if (scheduler.shouldDispatch(time, cap.toDouble())) count++;
+      }
+      expect(count, cap);
+    }
+  });
+
   test('frame scheduling uses elapsed time and drops overdue frames', () {
     final scheduler = PluginCanvasFrameScheduler();
 
