@@ -16,6 +16,7 @@ import '../l10n/app_localizations.dart';
 import '../widgets/window_chrome.dart';
 import 'plugin_canvas_fonts.dart';
 import 'plugin_canvas_pixels.dart';
+import 'plugin_canvas_refresh.dart';
 import 'plugin_canvas_scene.dart';
 import 'plugin_canvas_sprites.dart';
 import 'plugin_canvas_ticker.dart';
@@ -201,6 +202,8 @@ class _PluginCanvasState extends State<PluginCanvasPage>
   late final Widget workerView = worker.view;
   late final Ticker ticker;
   final frameScheduler = PluginCanvasFrameScheduler();
+  final refresh = PluginCanvasRefresh();
+  bool _visible = false;
   final clock = Stopwatch()..start();
   final input = <List<Object>>[];
   final focus = FocusNode();
@@ -260,7 +263,24 @@ class _PluginCanvasState extends State<PluginCanvasPage>
     });
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _visible =
+        TickerMode.valuesOf(context).enabled &&
+        ModalRoute.isCurrentOf(context) != false;
+    _updateRefresh();
+  }
+
+  void _updateRefresh() {
+    refresh.update(
+      active: _visible && ticker.isActive,
+      fps: player.pluginCanvasFps,
+    );
+  }
+
   void _trackChanged() {
+    _updateRefresh();
     if (trackId == player.current?.id) return;
     trackId = player.current?.id;
     _resetPositionClock();
@@ -284,6 +304,7 @@ class _PluginCanvasState extends State<PluginCanvasPage>
     actionQueue.clear();
     eventEpoch.close();
     wasmCalls.close();
+    refresh.dispose();
     ticker.dispose();
     focus.dispose();
     player.removeListener(_trackChanged);
@@ -480,8 +501,11 @@ class _PluginCanvasState extends State<PluginCanvasPage>
             focus.requestFocus();
             frameScheduler.reset();
             ticker.start();
+            _updateRefresh();
+          } else if (next['animate'] != true && ticker.isActive) {
+            ticker.stop();
+            _updateRefresh();
           }
-          if (next['animate'] != true && ticker.isActive) ticker.stop();
         } else if (renderedEpoch != epoch) {
           renderedEpoch = epoch;
         }
@@ -511,6 +535,7 @@ class _PluginCanvasState extends State<PluginCanvasPage>
     } catch (e) {
       if (current(epoch)) {
         ticker.stop();
+        _updateRefresh();
         setState(() => error = e.toString());
       }
     } finally {
@@ -628,7 +653,11 @@ class _PluginCanvasState extends State<PluginCanvasPage>
         if (batch.isNotEmpty) await _chunk('lyrics', batch, epoch);
         return null;
       case 'audioLevels':
-        return _audioLevels(epoch, r['duration'], optional: r['optional'] == true);
+        return _audioLevels(
+          epoch,
+          r['duration'],
+          optional: r['optional'] == true,
+        );
       case 'pickText':
         pickedText = null;
         final raw = r['extensions'] ?? [r['extension']];

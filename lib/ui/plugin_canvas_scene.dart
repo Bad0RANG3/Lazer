@@ -342,15 +342,11 @@ class PluginCanvasScene extends StatefulWidget {
     PluginSpritePaintBuffer? buffer,
     int? frameToken,
   }) {
-    final sampled = PluginCanvasPixels.usesSpriteSamples(v);
-    final directMsaa =
-        v.length == 6 && v[5] == 'msaa4' ||
-        v.length == 7 && v[5] == 'msaa4' && v[6] == 'tl-br';
+    final coverage = PluginCanvasPixels.isSpriteCoverageLayer(v);
     if (v.length != 4 &&
         v.length != 5 &&
         !(v.length == 6 && v[5] == 4) &&
-        !directMsaa &&
-        !sampled) {
+        !coverage) {
       return null;
     }
     final textureName = v[1] is String ? v[1] as String : null;
@@ -365,6 +361,13 @@ class PluginCanvasScene extends StatefulWidget {
     final image =
         resolved ?? (textureName == null ? null : textures[textureName]);
     if (image == null) return null;
+    // An atlas outside the mobile cache budget still needs its coverage
+    // plane. Draw it with the existing per-quad shader in the same layer.
+    final sampled =
+        coverage &&
+        resolved == null &&
+        (!PluginCanvasPixels.useGpuFastPath ||
+            PluginCanvasPixels.useMobileGpuFastPath);
     final quads = PluginSpritePainter.decodeQuads(v[3]);
     if (quads == null) return null;
     final format = resolved == null ? rawFormat : null;
@@ -905,6 +908,7 @@ class PluginCanvasScene extends StatefulWidget {
     var index = 0;
     for (final v in layers.whereType<List>().take(512)) {
       final layerIndex = index++;
+      if (v.isEmpty) continue;
       if (v.length > 8 &&
           v[0] == 'artwork' &&
           v[8] == 'sampled' &&

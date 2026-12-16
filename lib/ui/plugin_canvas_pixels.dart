@@ -19,13 +19,26 @@ bool _deepCanvasValueEquals(Object? left, Object? right) {
 /// Built-in canvas programs. Plugin packages supply only textures and numbers.
 abstract final class PluginCanvasPixels {
   static const gpuBatchVersion = 1;
+
+  @visibleForTesting
+  static bool debugSimulateProfileMode = false;
+
+  static bool get _mobile =>
+      defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS;
+
+  // Also controls packedSpriteVersion negotiation in PluginCanvasPage.
   static bool get useGpuFastPath =>
       !kIsWeb &&
-      (kReleaseMode || kProfileMode) &&
-      defaultTargetPlatform == TargetPlatform.windows;
+      (kReleaseMode ||
+          kProfileMode ||
+          kDebugMode && debugSimulateProfileMode) &&
+      (defaultTargetPlatform == TargetPlatform.windows || _mobile);
+
+  static bool get useMobileGpuFastPath => useGpuFastPath && _mobile;
+
   static final _programs = <String, ui.FragmentProgram>{};
   static final _loads = <String, Future<void>>{};
-  static bool _allProgramsLoaded = false;
   static const _assets = {
     'composite': 'shaders/canvas_composite.frag',
     'tileMasks': 'shaders/canvas_tile_mask.frag',
@@ -62,43 +75,57 @@ abstract final class PluginCanvasPixels {
     ];
   }
 
-  static Iterable<List> _drawableLayers(List layers) sync* {
+  static Iterable<List> drawableLayers(List layers) sync* {
+    var remaining = 2048;
     for (final layer in layers.take(512).whereType<List>()) {
       if (isGpuBatch(layer)) {
-        yield* gpuBatchLayers(layer);
+        for (final child in gpuBatchLayers(layer)) {
+          yield child;
+          if (--remaining == 0) return;
+        }
       } else {
         yield layer;
+        if (--remaining == 0) return;
       }
     }
   }
 
   static Future<void> prepare(Object? layers) async {
-    if (_allProgramsLoaded) return;
     if (layers is! List) return;
-    final drawable = _drawableLayers(layers).take(2048).toList();
-    final needed = {
-      if (drawable.any(
-        (v) =>
-            v.length == 4 && v[0] == 'glyphs' && v[2] == 'straight-rgba8' ||
-            usesSpriteSamples(v) ||
-            v.length > 8 && v[0] == 'artwork' && v[8] == 'sampled' ||
-            v.length == 10 && v[0] == 'ring' && v[9] == 'msaa4',
-      ))
-        'sampleResolve',
-      for (final layer in drawable)
-        if (layer.length == 10 && layer[0] == 'ring' && layer[9] == 'msaa4')
-          'sampleRing'
-        else if (layer.isNotEmpty && _assets.containsKey(layer.first))
-          layer.first as String
-        else if (layer.length >= 5 &&
-            layer.first == 'sprites' &&
-            (layer[4] is int || layer[4] is List))
-          'spritePlanes'
-        else if (layer.length > 8 &&
-            layer.first == 'artwork' &&
-            layer[8] == 'sampled')
-          'spritePlanes',
-    };
+    final direct = useGpuFastPath;
+    if (_programs.length == _assets.length ||
+        direct &&
+            _programs.length == _assets.length - 1 &&
+            !_programs.containsKey('sampleResolve')) {
+      return;
+    }
+    final needed = <String>{};
+    for (final layer in drawableLayers(layers)) {
+      if (layer.isEmpty) continue;
+      final kind = layer.first;
+      final ring = kind == 'ring' && layer.length == 10 && layer[9] == 'msaa4';
+      final artwork =
+          kind == 'artwork' && layer.length > 8 && layer[8] == 'sampled';
+      if (!direct &&
+          (ring ||
+              artwork ||
+              usesSpriteSamples(layer) ||
+              kind == 'glyphs' &&
+                  layer.length == 4 &&
+                  layer[2] == 'straight-rgba8')) {
+        needed.add('sampleResolve');
+      }
+      if (ring) {
+        needed.add('sampleRing');
+      } else if (_assets.containsKey(kind)) {
+        needed.add(kind as String);
+      } else if (artwork ||
+          kind == 'sprites' &&
+              layer.length >= 5 &&
+              (layer[4] is int || layer[4] is List)) {
+        needed.add('spritePlanes');
+      }
+    }
     for (final name in needed) {
       if (_programs.containsKey(name)) continue;
       await (_loads[name] ??= ui.FragmentProgram.fromAsset(_assets[name]!)
@@ -108,9 +135,6 @@ abstract final class PluginCanvasPixels {
           .whenComplete(() {
             _loads.remove(name);
           }));
-    }
-    if (_assets.keys.every(_programs.containsKey)) {
-      _allProgramsLoaded = true;
     }
   }
 
@@ -304,7 +328,10 @@ class _PluginPixelLayerState extends State<PluginPixelLayer> {
     if (!scale.isFinite || scale <= 0 || !size.isFinite || size.isEmpty) return;
     final width = (size.width * scale).ceil();
     final height = (size.height * scale).ceil();
-    if (width > 8192 || height > 8192 || width * height > 8 * 1024 * 1024) {
+    final mobile = PluginCanvasPixels.useMobileGpuFastPath;
+    final maxEdge = mobile ? 4096 : 8192;
+    final maxPixels = (mobile ? 4 : 8) * 1024 * 1024;
+    if (width > maxEdge || height > maxEdge || width * height > maxPixels) {
       return;
     }
     // Let an in-progress resize or transition invalidate this request first.

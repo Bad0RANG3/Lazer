@@ -111,7 +111,7 @@ class WasmPluginRuntime implements PluginRuntime {
           if (bytes.isEmpty || bytes.length > maxWasmMessageBytes) {
             throw const FormatException('Invalid Wasm response size');
           }
-          final result = _decodeResponse(bytes);
+          final result = decodeWasmResponse(utf8.decode(bytes));
           if (!interactive || result is! Map || result['continuePageEvent'] != true) return result;
           payload = _encodeRequest('page_continue', {'page': args['page'], 'id': args['id']});
         }
@@ -174,12 +174,13 @@ Uint8List _encodeRequest(String operation, Map<String, dynamic> args) {
   return sink.output.takeBytes();
 }
 
-Object? _decodeResponse(Uint8List bytes) {
+/// Both executors enforce the byte limit before delivering a UTF-8 response.
+Object? decodeWasmResponse(String response) {
   // Do not let nested guest JSON exhaust the UI isolate's call stack, or let
   // the JSON decoder's error text copy private provider data into diagnostics.
   var depth = 0;
   var string = false, escaped = false;
-  for (final b in bytes) {
+  for (final b in response.codeUnits) {
     if (string) {
       if (escaped) { escaped = false; }
       else if (b == 0x5c) { escaped = true; }
@@ -193,7 +194,7 @@ Object? _decodeResponse(Uint8List bytes) {
     }
   }
   try {
-    return jsonDecode(utf8.decode(bytes));
+    return jsonDecode(response);
   } on FormatException {
     throw const FormatException('Invalid UTF-8 JSON from Wasm plugin');
   }

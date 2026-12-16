@@ -38,6 +38,9 @@ class MainActivity : AudioServiceActivity() {
     private var logExportResult: MethodChannel.Result? = null
     private var logExportText: String? = null
     private var statusBarHidden = false
+    private val canvasRefresh = PluginCanvasRefresh()
+    private var activityResumed = false
+    private var canvasFps = 0f
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -117,6 +120,11 @@ class MainActivity : AudioServiceActivity() {
                     "setStatusBarHidden" -> {
                         statusBarHidden = call.argument<Boolean>("hidden") == true
                         applyStatusBarVisibility()
+                        result.success(null)
+                    }
+                    "setPluginCanvasRefreshRate" -> {
+                        canvasFps = call.argument<Number>("fps")?.toFloat() ?: 0f
+                        updateCanvasRefresh()
                         result.success(null)
                     }
                     else -> result.notImplemented()
@@ -219,12 +227,36 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
+        updateCanvasRefresh()
         applyStatusBarVisibility()
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        updateCanvasRefresh()
+        super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        updateCanvasRefresh(hasFocus)
         if (hasFocus) applyStatusBarVisibility()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateCanvasRefresh()
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        canvasFps = 0f
+        updateCanvasRefresh()
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private fun updateCanvasRefresh(focused: Boolean = hasWindowFocus()) {
+        canvasRefresh.update(window, if (activityResumed && focused) canvasFps else 0f)
     }
 
     private fun applyStatusBarVisibility() {

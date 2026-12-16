@@ -1,6 +1,4 @@
-import 'dart:async';
-import 'dart:typed_data';
-
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 import '../plugins/plugin_manager.dart';
@@ -8,46 +6,60 @@ import '../plugins/wasm/wasm_module_policy.dart';
 import '../plugins/wasm_plugin_runtime.dart';
 import 'plugin_canvas_worker_webview.dart';
 
-/// Runs a canvas page through the native Wasm executor when the page module
-/// does not require a host import. The WebView worker remains available for
-/// modules that need the previous execution environment or for native engine
-/// compatibility failures.
+/// A page owns a single Wasm instance. Only switch engines during startup,
+/// before the first stateful page event has been dispatched.
 class PluginCanvasWorker {
   PluginCanvasWorker(this.manager, this.plugin) {
-    _backend = _open();
-    _backend.ignore();
+    _ready = _open();
+    _ready.ignore();
   }
 
   final PluginManager manager;
   final InstalledPlugin plugin;
-  late final Future<_PluginCanvasWorkerBackend> _backend;
+  late final Future<void> _ready;
+  final _webView = ValueNotifier<PluginCanvasWebViewWorker?>(null);
+  WasmPluginRuntime? _runtime;
   bool closed = false;
 
-  Widget get view => FutureBuilder<_PluginCanvasWorkerBackend>(
-    future: _backend,
-    builder: (context, snapshot) =>
-        snapshot.data?.view ?? const SizedBox.shrink(),
+  // The platform view must mount before its Worker can acknowledge startup.
+  Widget get view => ValueListenableBuilder<PluginCanvasWebViewWorker?>(
+    valueListenable: _webView,
+    builder: (context, worker, _) => worker?.view ?? const SizedBox.shrink(),
   );
 
   Future<Object?> invoke(String operation, Map<String, dynamic> args) async {
-    final backend = await _backend;
+    await _ready;
     if (closed) throw StateError('Session closed');
-    return backend.invoke(operation, args);
+    final web = _webView.value;
+    if (web != null) return web.invoke(operation, args);
+    return _runtime!.invoke(operation, args);
   }
 
   void close() {
     if (closed) return;
     closed = true;
-    _backend.then((backend) => backend.close()).ignore();
+    _webView.value?.close();
+    _webView.dispose();
+    _runtime?.close();
   }
 
-  Future<_PluginCanvasWorkerBackend> _open() async {
+  Future<void> _open() async {
     final module = await manager.readPageModule(plugin);
     if (closed) throw StateError('Session closed');
     validateWasmPluginModule(module);
 
-    if (wasmDeclaresImports(module)) {
-      return _createWebViewBackend(module);
+    final needsImports = wasmDeclaresImports(module);
+    final mobile =
+        defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS;
+    if (mobile || needsImports) {
+      try {
+        await _startWebView(module);
+        return;
+      } catch (_) {
+        if (closed || needsImports) rethrow;
+        // A restricted or outdated system WebView may lack WebAssembly.
+      }
     }
 
     final runtime = WasmPluginRuntime(
@@ -56,73 +68,26 @@ class PluginCanvasWorker {
       timeout: const Duration(seconds: 15),
       startupTimeout: const Duration(seconds: 15),
     );
+    _runtime = runtime;
     try {
       await runtime.start();
-      if (closed) {
-        await _shutdown(runtime);
-        throw StateError('Session closed');
-      }
-      return _NativePluginCanvasWorkerBackend(runtime);
-    } catch (error, stack) {
-      await _shutdown(runtime);
-      if (closed) Error.throwWithStackTrace(error, stack);
-      return _createWebViewBackend(module);
-    }
-  }
-
-  _PluginCanvasWorkerBackend _createWebViewBackend(Uint8List module) =>
-      _WebViewPluginCanvasWorkerBackend(
-        PluginCanvasWebViewWorker(manager, plugin, module: module),
-      );
-
-  static Future<void> _shutdown(WasmPluginRuntime runtime) async {
-    try {
-      await runtime.shutdown();
     } catch (_) {
-      // The native engine has already been closed. A fallback worker can still
-      // be created when shutdown only reports the original startup failure.
+      await runtime.shutdown();
+      _runtime = null;
+      if (closed || mobile) rethrow;
+      await _startWebView(module);
     }
   }
-}
 
-abstract interface class _PluginCanvasWorkerBackend {
-  Widget get view;
-
-  Future<Object?> invoke(String operation, Map<String, dynamic> args);
-
-  void close();
-}
-
-final class _NativePluginCanvasWorkerBackend
-    implements _PluginCanvasWorkerBackend {
-  _NativePluginCanvasWorkerBackend(this.runtime);
-
-  final WasmPluginRuntime runtime;
-
-  @override
-  Widget get view => const SizedBox.shrink();
-
-  @override
-  Future<Object?> invoke(String operation, Map<String, dynamic> args) =>
-      runtime.invoke(operation, args);
-
-  @override
-  void close() => runtime.close();
-}
-
-final class _WebViewPluginCanvasWorkerBackend
-    implements _PluginCanvasWorkerBackend {
-  _WebViewPluginCanvasWorkerBackend(this.worker);
-
-  final PluginCanvasWebViewWorker worker;
-
-  @override
-  Widget get view => worker.view;
-
-  @override
-  Future<Object?> invoke(String operation, Map<String, dynamic> args) =>
-      worker.invoke(operation, args);
-
-  @override
-  void close() => worker.close();
+  Future<void> _startWebView(Uint8List module) async {
+    final worker = PluginCanvasWebViewWorker(module);
+    _webView.value = worker;
+    try {
+      await worker.ready;
+    } catch (_) {
+      worker.close();
+      if (!closed) _webView.value = null;
+      rethrow;
+    }
+  }
 }

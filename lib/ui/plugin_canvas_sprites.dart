@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 
@@ -17,7 +18,12 @@ class PluginCanvasTextures {
   final images = <String, ui.Image>{};
   final spriteTextures = <String, ui.Image>{};
   final _inline = <String>{};
-  final _spriteRequests = <String>{};
+  // Aliases share the resolved texture. Remember a failed allocation so
+  // subsequent frames can immediately use the live shader.
+  final _mobilePlanes = <(ui.Image, String), ui.Image?>{};
+  static const _maxAtlasPixels = 4 * 1024 * 1024;
+  static const _maxMobilePixels = 12 * 1024 * 1024;
+  int _mobilePixels = 0;
   int _epoch = 0;
   static const _png = 'data:image/png;base64,';
 
@@ -88,76 +94,124 @@ class PluginCanvasTextures {
     }
   }
 
-  Iterable<List> _spriteLayers(Object? layers) sync* {
-    if (layers is! List) return;
-    for (final layer in layers.take(512).whereType<List>()) {
-      if (layer.isEmpty) continue;
-      if (layer[0] == 'gpuBatch' && layer.length == 3 && layer[2] is List) {
-        yield* _spriteLayers(layer[2]);
-      } else if (layer[0] == 'sprites') {
-        yield layer;
-      }
-    }
-  }
-
   Future<void> _prepareSpriteTextures(Object? layers, int epoch) async {
-    final pending = <(String, ui.Image, Object)>[];
-    final requested = <String>[];
-    void discardPending() {
-      for (final (_, image, _) in pending) {
-        image.dispose();
-      }
-      pending.clear();
-      for (final key in requested) {
-        _spriteRequests.remove(key);
-      }
-    }
-
+    if (layers is! List) return;
+    final mobile = PluginCanvasPixels.useMobileGpuFastPath;
+    if (mobile && PluginCanvasPixels.spritePlanes == null) return;
+    final pending = <String, ui.Image>{};
+    final planes = <(ui.Image, String), ui.Image?>{};
+    var pixels = _mobilePixels;
     try {
-      for (final layer in _spriteLayers(layers)) {
+      for (final layer in PluginCanvasPixels.drawableLayers(layers)) {
         if (layer.length < 5 ||
+            layer[0] != 'sprites' ||
             layer[1] is! String ||
             layer[4] is! int && layer[4] is! List) {
           continue;
         }
-        // Resolve the color and coverage planes once for direct GPU draws.
-        // Tiled HUD layouts retain their own UV and trimming rules.
-        if (PluginCanvasPixels.isSpriteCoverageLayer(layer) &&
-            layer[4] is! int) {
+        final format = layer[4];
+        if (!mobile &&
+            format is List &&
+            PluginCanvasPixels.isSpriteCoverageLayer(layer)) {
           continue;
         }
         final name = layer[1] as String;
-        final format = layer[4];
+        if (_inline.contains(name)) continue;
         final key = spriteKey(name, format);
-        if (spriteTextures.containsKey(key)) {
+        if (spriteTextures.containsKey(key) || pending.containsKey(key)) {
           continue;
         }
         final source = images[name];
         if (source == null) continue;
-        if (!_spriteRequests.add(key)) continue;
-        requested.add(key);
-        final resolved = await _resolveSpriteTexture(source, format);
+        final ui.Image? resolved;
+        final planeKey = (source, spriteKey('', format));
+        if (mobile) {
+          if (_mobilePlanes.containsKey(planeKey)) {
+            final cached = _mobilePlanes[planeKey];
+            if (cached != null) spriteTextures[key] = cached;
+            continue;
+          }
+          if (planes.containsKey(planeKey)) {
+            final cached = planes[planeKey];
+            if (cached != null) pending[key] = cached;
+            continue;
+          }
+          if (format is int) {
+            final area = source.width * format;
+            if (format <= 0 ||
+                format + (format + 2) ~/ 3 != source.height ||
+                area > _maxAtlasPixels ||
+                pixels + area > _maxMobilePixels) {
+              continue;
+            }
+            resolved = await _resolveMobilePlane(source, format);
+          } else {
+            final layout = PluginSpriteTileLayout.parse(format, source);
+            if (layout == null ||
+                pixels + layout.width * layout.height > _maxMobilePixels) {
+              continue;
+            }
+            // A multi-byte tile index must never be linearly filtered. Resolve
+            // it with integer addressing once, then batch HUD quads normally.
+            resolved = await _resolveSpriteTexture(source, format);
+          }
+        } else {
+          resolved = await _resolveSpriteTexture(source, format);
+        }
         if (epoch != _epoch) {
           resolved?.dispose();
-          discardPending();
           return;
         }
-        if (resolved == null) {
-          _spriteRequests.remove(key);
-          continue;
+        if (mobile) {
+          planes[planeKey] = resolved;
+          if (resolved != null) pixels += resolved.width * resolved.height;
         }
-        pending.add((key, resolved, format));
+        if (resolved != null) pending[key] = resolved;
       }
-      if (epoch != _epoch) {
-        discardPending();
-        return;
+      spriteTextures.addAll(pending);
+      _mobilePlanes.addAll(planes);
+      _mobilePixels = pixels;
+      pending.clear();
+    } finally {
+      if (pending.isNotEmpty) {
+        for (final image in pending.values.toSet()) {
+          image.dispose();
+        }
       }
-      for (final (key, image, _) in pending) {
-        spriteTextures[key] = image;
-      }
+    }
+  }
+
+  // Impeller can bind ImageShader directly for drawVertices. Resolve the
+  // coverage rows at texel centers once, without reading the atlas into Dart.
+  Future<ui.Image?> _resolveMobilePlane(ui.Image source, int height) async {
+    final program = PluginCanvasPixels.spritePlanes;
+    if (program == null) return null;
+    final shader = _spriteShader(
+      program,
+      source,
+      source.width.toDouble(),
+      height.toDouble(),
+      null,
+      (1.0, 1.0, 1.0, 1.0),
+    );
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    canvas.drawRect(
+      Rect.fromLTWH(0, 0, source.width.toDouble(), height.toDouble()),
+      Paint()
+        ..isAntiAlias = false
+        ..blendMode = BlendMode.src
+        ..shader = shader,
+    );
+    final picture = recorder.endRecording();
+    try {
+      return await picture.toImage(source.width, height);
     } catch (_) {
-      discardPending();
-      rethrow;
+      // Keep the live plane shader available on constrained devices.
+      return null;
+    } finally {
+      picture.dispose();
+      shader.dispose();
     }
   }
 
@@ -179,7 +233,10 @@ class PluginCanvasTextures {
     final logicalWidth = tileLayout?.width ?? width;
     if (logicalWidth <= 0 ||
         height <= 0 ||
-        logicalWidth * height > 4 * 1024 * 1024) {
+        logicalWidth * height >
+            (PluginCanvasPixels.useMobileGpuFastPath
+                ? 6 * 1024 * 1024
+                : _maxAtlasPixels)) {
       return null;
     }
     final pixels = await source.toByteData(
@@ -190,91 +247,13 @@ class PluginCanvasTextures {
       pixels.offsetInBytes,
       pixels.lengthInBytes,
     );
-    final output = Uint8List(logicalWidth * height * 4);
-    final formatList = tileLayout == null ? null : format as List;
-    final edge = tileLayout?.edge ?? 0;
-    final tileColumns = formatList == null
-        ? 0
-        : (logicalWidth + edge - 1) ~/ edge;
-    final tileRows = formatList == null ? 0 : (height + edge - 1) ~/ edge;
-    final tileCount = tileColumns * tileRows;
-    final indexRows = formatList == null ? 0 : (tileCount + width - 1) ~/ width;
-    final blockRows = formatList == null ? 0 : edge + 1;
-    final blockStride = formatList == null
-        ? 0
-        : blockRows + (blockRows + 2) ~/ 3;
-    final blockColumns = formatList == null ? 0 : width ~/ blockRows;
-
-    int byteAt(int x, int y, int channel) =>
-        input[(y * width + x) * 4 + channel];
-    int coverageAt(int x, int y) {
-      if (formatList == null) {
-        final coverageY = height + y ~/ 3;
-        return byteAt(x, coverageY, y % 3);
-      }
-      final tileX = x ~/ edge;
-      final tileY = y ~/ edge;
-      final entry = tileY * tileColumns + tileX;
-      final indexX = entry % width;
-      final indexY = entry ~/ width;
-      final block = byteAt(indexX, indexY, 0) * 256 + byteAt(indexX, indexY, 1);
-      final originX = (block % blockColumns) * blockRows;
-      final originY = indexRows + (block ~/ blockColumns) * blockStride;
-      final localY = y % edge;
-      return byteAt(
-        originX + x % edge,
-        originY + blockRows + localY ~/ 3,
-        localY % 3,
-      );
-    }
-
-    for (var y = 0; y < height; y++) {
-      for (var x = 0; x < logicalWidth; x++) {
-        final sourceX = formatList == null ? x : x % edge;
-        final sourceY = formatList == null ? y : y % edge;
-        final sourceOriginX = formatList == null
-            ? 0
-            : (() {
-                final tileX = x ~/ edge;
-                final tileY = y ~/ edge;
-                final entry = tileY * tileColumns + tileX;
-                final indexX = entry % width;
-                final indexY = entry ~/ width;
-                final block =
-                    byteAt(indexX, indexY, 0) * 256 + byteAt(indexX, indexY, 1);
-                return (block % blockColumns) * blockRows;
-              })();
-        final sourceOriginY = formatList == null
-            ? 0
-            : (() {
-                final tileX = x ~/ edge;
-                final tileY = y ~/ edge;
-                final entry = tileY * tileColumns + tileX;
-                final indexX = entry % width;
-                final indexY = entry ~/ width;
-                final block =
-                    byteAt(indexX, indexY, 0) * 256 + byteAt(indexX, indexY, 1);
-                return indexRows + (block ~/ blockColumns) * blockStride;
-              })();
-        final red = byteAt(sourceOriginX + sourceX, sourceOriginY + sourceY, 0);
-        final green = byteAt(
-          sourceOriginX + sourceX,
-          sourceOriginY + sourceY,
-          1,
-        );
-        final blue = byteAt(
-          sourceOriginX + sourceX,
-          sourceOriginY + sourceY,
-          2,
-        );
-        final alpha = coverageAt(x, y);
-        final offset = (y * logicalWidth + x) * 4;
-        output[offset] = (red * alpha + 127) ~/ 255;
-        output[offset + 1] = (green * alpha + 127) ~/ 255;
-        output[offset + 2] = (blue * alpha + 127) ~/ 255;
-        output[offset + 3] = alpha;
-      }
-    }
+    final output = await compute(_unpackAtlas, (
+      input,
+      width,
+      height,
+      tileLayout,
+    ));
+    if (output == null) return null;
     final buffer = await ui.ImmutableBuffer.fromUint8List(output);
     final descriptor = ui.ImageDescriptor.raw(
       buffer,
@@ -295,11 +274,57 @@ class PluginCanvasTextures {
     }
   }
 
+  static Uint8List? _unpackAtlas(
+    (Uint8List, int, int, PluginSpriteTileLayout?) data,
+  ) {
+    final (input, width, height, tiles) = data;
+    final logicalWidth = tiles?.width ?? width;
+    final output = Uint8List(logicalWidth * height * 4);
+    final edge = tiles?.edge ?? math.max(width, height);
+    final blockSize = edge + 1;
+    final blockStride = blockSize + (blockSize + 2) ~/ 3;
+    final blockColumns = width ~/ blockSize;
+    var entry = 0;
+    for (var top = 0; top < height; top += edge) {
+      for (var left = 0; left < logicalWidth; left += edge) {
+        var origin = 0;
+        if (tiles != null) {
+          final index = 4 * entry++;
+          final block = input[index] * 256 + input[index + 1];
+          final x = (block % blockColumns) * blockSize;
+          final y = tiles.indexRows + (block ~/ blockColumns) * blockStride;
+          if ((y + blockStride) * width * 4 > input.length) return null;
+          origin = y * width + x;
+        }
+        final mask = origin + (tiles == null ? height : blockSize) * width;
+        final rows = math.min(edge, height - top);
+        final columns = math.min(edge, logicalWidth - left);
+        for (var y = 0; y < rows; y++) {
+          var rgb = 4 * (origin + y * width);
+          var alphaIndex = 4 * (mask + y ~/ 3 * width) + y % 3;
+          var dest = 4 * ((top + y) * logicalWidth + left);
+          for (var x = 0; x < columns; x++) {
+            final alpha = input[alphaIndex];
+            output[dest] = (input[rgb] * alpha + 127) ~/ 255;
+            output[dest + 1] = (input[rgb + 1] * alpha + 127) ~/ 255;
+            output[dest + 2] = (input[rgb + 2] * alpha + 127) ~/ 255;
+            output[dest + 3] = alpha;
+            rgb += 4;
+            alphaIndex += 4;
+            dest += 4;
+          }
+        }
+      }
+    }
+    return output;
+  }
+
   Future<void> load(Map<String, Uint8List> files) async {
     _epoch++;
     final retiredSprites = spriteTextures.values.toSet().toList();
     spriteTextures.clear();
-    _spriteRequests.clear();
+    _mobilePlanes.clear();
+    _mobilePixels = 0;
     final decoded = Map<Uint8List, ui.Image>.identity();
     final replaced = <ui.Image>[];
     try {
@@ -340,8 +365,9 @@ class PluginCanvasTextures {
   void dispose() {
     _epoch++;
     _inline.clear();
-    _spriteRequests.clear();
-    for (final image in spriteTextures.values) {
+    _mobilePlanes.clear();
+    _mobilePixels = 0;
+    for (final image in spriteTextures.values.toSet()) {
       image.dispose();
     }
     spriteTextures.clear();
@@ -605,6 +631,36 @@ class PluginSpriteTileLayout {
   }
 }
 
+ui.FragmentShader _spriteShader(
+  ui.FragmentProgram program,
+  ui.Image image,
+  double width,
+  double height,
+  PluginSpriteTileLayout? tiles,
+  (double, double, double, double) color, [
+  List<double> geometry = const [0.0],
+]) {
+  final shader = program.fragmentShader();
+  final values = [
+    image.width.toDouble(),
+    image.height.toDouble(),
+    height,
+    width,
+    (tiles?.edge ?? 0).toDouble(),
+    (tiles?.indexRows ?? 0).toDouble(),
+    color.$1,
+    color.$2,
+    color.$3,
+    color.$4,
+    ...geometry,
+  ];
+  for (var i = 0; i < values.length; i++) {
+    shader.setFloat(i, values[i]);
+  }
+  shader.setImageSampler(0, image, filterQuality: FilterQuality.low);
+  return shader;
+}
+
 // Project a textured unit square in homogeneous coordinates. In particular,
 // a billboard crossing the camera must be clipped before perspective division.
 void _drawProjectedSprite(
@@ -834,6 +890,7 @@ class _PackedSpriteQuads extends ListBase<List<Object>> {
 /// Pixel-space atlas coordinates, clockwise screen vertices starting at the
 /// upper left. Two triangles use the same diagonal throughout the draw list.
 class PluginSpritePainter extends PluginSamplePainter {
+  static const maxQuads = 2048;
   PluginSpritePainter(
     this.image,
     this.quads,
@@ -869,7 +926,7 @@ class PluginSpritePainter extends PluginSamplePainter {
     if (data is List) return data;
     const prefix = 'f32x20:';
     const stride = _PackedSpriteQuads.stride;
-    const maxBytes = 2048 * stride * Float32List.bytesPerElement;
+    const maxBytes = maxQuads * stride * Float32List.bytesPerElement;
     if (data is! String ||
         !data.startsWith(prefix) ||
         data.length > prefix.length + ((maxBytes + 2) ~/ 3) * 4 ||
@@ -891,7 +948,7 @@ class PluginSpritePainter extends PluginSamplePainter {
   @override
   Rect? deviceBounds(Size size) {
     Rect? bounds;
-    for (final q in quads.take(2048).whereType<List>()) {
+    for (final q in quads.take(maxQuads).whereType<List>()) {
       if (q.length < 12 ||
           !q
               .skip(4)
@@ -948,27 +1005,7 @@ class PluginSpritePainter extends PluginSamplePainter {
     ui.FragmentShader configureShader(
       (double, double, double, double) color, [
       List<double> geometry = const [0.0],
-    ]) {
-      final packed = program!.fragmentShader();
-      final values = [
-        image.width.toDouble(),
-        image.height.toDouble(),
-        height,
-        width,
-        (tiles?.edge ?? 0).toDouble(),
-        (tiles?.indexRows ?? 0).toDouble(),
-        color.$1,
-        color.$2,
-        color.$3,
-        color.$4,
-        ...geometry,
-      ];
-      for (var i = 0; i < values.length; i++) {
-        packed.setFloat(i, values[i]);
-      }
-      packed.setImageSampler(0, image, filterQuality: FilterQuality.low);
-      return packed;
-    }
+    ]) => _spriteShader(program!, image, width, height, tiles, color, geometry);
 
     ui.FragmentShader? packedShader() {
       if (program == null) return null;
@@ -1000,7 +1037,7 @@ class PluginSpritePainter extends PluginSamplePainter {
       colors.clear();
     }
 
-    for (final q in quads.take(2048)) {
+    for (final q in quads.take(maxQuads)) {
       if (q is! List ||
           (q.length != 12 &&
               q.length != 13 &&
@@ -1117,7 +1154,10 @@ class PluginSpritePainter extends PluginSamplePainter {
         return (value * grid).round() / grid;
       }
 
-      final trim = q.length == 18 && q[13] == 'trim' && sampleQuads;
+      final trim =
+          q.length == 18 &&
+          q[13] == 'trim' &&
+          (sampleQuads || PluginCanvasPixels.useMobileGpuFastPath);
       if (q.length == 18 &&
           (!q
                   .skip(14)
@@ -1337,35 +1377,56 @@ class PluginSpritePainter extends PluginSamplePainter {
       // XY is already projected into the stage viewport. Reciprocal W is
       // for perspective interpolation only, never a second projection.
       if (q.length == 18) {
-        final l = q[14] as num,
-            t = q[15] as num,
-            r = q[16] as num,
-            b = q[17] as num;
+        final left = (q[14] as num).clamp(0.0, 1.0).toDouble();
+        final top = (q[15] as num).clamp(0.0, 1.0).toDouble();
+        final right = (q[16] as num).clamp(0.0, 1.0).toDouble();
+        final bottom = (q[17] as num).clamp(0.0, 1.0).toDouble();
+        if (left >= right || top >= bottom) continue;
         final tl = Offset(point(4), point(5)),
             tr = Offset(point(6), point(7)),
             br = Offset(point(8), point(9)),
             bl = Offset(point(10), point(11));
-        Offset at(num x, num y) => x >= y
-            ? tl + (tr - tl) * x.toDouble() + (br - tr) * y.toDouble()
-            : tl + (br - bl) * x.toDouble() + (bl - tl) * y.toDouble();
-        for (final p in [at(l, t), at(r, t), at(r, b), at(l, b)]) {
+        void corner(double x, double y) {
+          final p = x >= y
+              ? tl + (tr - tl) * x + (br - tr) * y
+              : tl + (br - bl) * x + (bl - tl) * y;
           positions.addAll([p.dx, p.dy]);
+          uv.addAll([
+            u + (x - q[14]) * (r - u) / (q[16] - q[14]),
+            v + (y - q[15]) * (b - v) / (q[17] - q[15]),
+          ]);
         }
+
+        corner(left, top);
+        corner(right, top);
+        corner(right, bottom);
+        corner(left, bottom);
       } else {
         for (var i = 4; i < 12; i++) {
           positions.add(point(i));
         }
+        uv.addAll([u, v, r, v, r, b, u, b]);
       }
       colors.addAll([color, color, color, color]);
-      uv.addAll([u, v, r, v, r, b, u, b]);
-      indices.addAll([
-        first + 1,
-        first + 2,
-        first + 3,
-        first + 1,
-        first + 3,
-        first,
-      ]);
+      if (topLeftDiagonal && PluginCanvasPixels.useGpuFastPath) {
+        indices.addAll([
+          first,
+          first + 1,
+          first + 2,
+          first,
+          first + 2,
+          first + 3,
+        ]);
+      } else {
+        indices.addAll([
+          first + 1,
+          first + 2,
+          first + 3,
+          first + 1,
+          first + 3,
+          first,
+        ]);
+      }
     }
     flush();
     variants.values.forEach(finishDraw);
@@ -1403,7 +1464,8 @@ class PluginSpriteBatchPainter extends PluginSamplePainter {
       final previous = result.isEmpty ? null : result.last;
       if (previous != null &&
           previous._canMerge(painter) &&
-          previous.quads.length + painter.quads.length <= 2048) {
+          previous.quads.length + painter.quads.length <=
+              PluginSpritePainter.maxQuads) {
         result[result.length - 1] = previous._withQuads([
           ...previous.quads,
           ...painter.quads,
@@ -1449,7 +1511,7 @@ class PluginSpriteBatchPainter extends PluginSamplePainter {
         if (!next._directPacked ||
             painter.image != next.image ||
             painter.blend != next.blend ||
-            count + next.quads.length > 2048) {
+            count + next.quads.length > PluginSpritePainter.maxQuads) {
           break;
         }
         count += next.quads.length;

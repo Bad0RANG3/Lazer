@@ -90,17 +90,17 @@ function instantiate(bytes) {
       : guest.lazer_call;
 }
 
-async function call(request) {
+async function call(request, text = false) {
   if (!guest || request.byteLength > maxMessageBytes) throw new Error('Invalid WebAssembly request.');
-  utf8.decode(request);
+  if (!text) utf8.decode(request);
   const input = nonnegativeI32(guest.lazer_alloc(request.byteLength), 'lazer_alloc');
   view(input, request.byteLength).set(request);
   const output = nonnegativeI32(await callExport(input, request.byteLength), 'lazer_call');
   const length = nonnegativeI32(guest.lazer_result_len(), 'lazer_result_len');
   if (length === 0 || length > maxMessageBytes) throw new Error('Invalid WebAssembly result length.');
   const result = view(output, length);
-  utf8.decode(result);
-  return result.slice().buffer;
+  const json = utf8.decode(result);
+  return text ? json : result.slice().buffer;
 }
 
 self.onmessage = async ({ data }) => {
@@ -112,6 +112,14 @@ self.onmessage = async ({ data }) => {
         if (data[2] === true) settle(data[3]);
         else throw new Error(String(data[3] || 'host call failed'));
       }
+      return;
+    }
+    // WebView channels transport text. Perform the UTF-8 conversion in the
+    // worker and reuse the validated response instead of decoding it twice.
+    if (Array.isArray(data) && data.length === 2 && data[0] === 'callText' &&
+        typeof data[1] === 'string' && data[1].length <= maxMessageBytes) {
+      const json = await call(encoder.encode(data[1]), true);
+      self.postMessage({json});
       return;
     }
     if (!Array.isArray(data) || data.length !== 2 || !(data[1] instanceof ArrayBuffer)) {

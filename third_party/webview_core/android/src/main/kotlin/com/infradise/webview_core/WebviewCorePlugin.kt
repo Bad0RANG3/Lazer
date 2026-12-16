@@ -10,6 +10,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -64,14 +65,41 @@ class WebviewCorePlugin : FlutterPlugin, MethodCallHandler {
         val map = rawArgs as? Map<*, *> ?: emptyMap<Any?, Any?>()
         val controllerId = (map["controllerId"] as? Number)?.toInt() ?: 0
         instances.remove(controllerId)?.destroy()
+        val webView = try {
+            WebView(context)
+        } catch (error: RuntimeException) {
+            // A device can have its WebView provider disabled. Give the page
+            // a mountable placeholder while its owner handles the load error.
+            Handler(Looper.getMainLooper()).post {
+                reportUnavailable(controllerId, "System WebView unavailable")
+            }
+            return object : PlatformView {
+                private val placeholder = View(context)
+                override fun getView(): View = placeholder
+                override fun dispose() {}
+            }
+        }
         val instance = AndroidWebViewInstance(
-            context = context,
+            webView = webView,
             controllerId = controllerId,
             creationArgs = map,
             plugin = this
         )
         instances[controllerId] = instance
         return instance
+    }
+
+    internal fun reportUnavailable(controllerId: Int, description: String) {
+        sendEvent(
+            "onWebResourceError",
+            mapOf(
+                "controllerId" to controllerId,
+                "errorCode" to -1,
+                "description" to description,
+                "errorType" to "webContentProcessTerminated",
+                "isForMainFrame" to true
+            )
+        )
     }
 
     internal fun removeInstance(controllerId: Int, target: AndroidWebViewInstance) {
@@ -197,13 +225,12 @@ private class WebViewFactory(
 
 @SuppressLint("SetJavaScriptEnabled")
 internal class AndroidWebViewInstance(
-    context: Context,
+    private val webView: WebView,
     private val controllerId: Int,
     creationArgs: Map<*, *>,
     private val plugin: WebviewCorePlugin
 ) : PlatformView {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val webView: WebView = WebView(context)
     private val defaultUserAgent: String
     private var hasNavigationDecision: Boolean = false
     private var approvedNavigationUrl: String? = null
@@ -258,6 +285,14 @@ internal class AndroidWebViewInstance(
         }
 
         webView.webViewClient = object : WebViewClient() {
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                if (!destroyed) {
+                    plugin.reportUnavailable(controllerId, "WebView renderer terminated")
+                    this@AndroidWebViewInstance.dispose()
+                }
+                return true
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 if (destroyed) return
                 val safeUrl = url ?: ""
