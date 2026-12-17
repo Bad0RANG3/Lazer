@@ -12,6 +12,7 @@ import '../data/models.dart';
 import '../downloads/download_dialog.dart';
 import '../l10n/app_localizations.dart';
 import '../state/app_state.dart';
+import '../state/ui_preferences.dart' show useCompactLayout;
 import '../storage/cross_platform_playlist_store.dart';
 import '../theme/apple_design.dart';
 import '../theme/lazer_theme.dart';
@@ -24,6 +25,15 @@ import '../widgets/window_chrome.dart';
 import 'login.dart';
 import 'widgets.dart';
 import '../theme/shape_scale.dart';
+
+const double _playlistMaxWidth = 1100;
+
+/// Desktop keeps the locator outside the reading column. The lane is wide
+/// enough for the button plus breathing room on either side, so it never sits
+/// on top of a track's duration while the list is scrolling underneath it.
+const double _locateLaneWidth = 72;
+const double _desktopLocateBottom = 18;
+const double _mobileLocateInset = 16;
 
 /// The liked-songs library entry.
 class AppLikesPage extends StatelessWidget {
@@ -489,6 +499,56 @@ class _AppPlaylistPageState extends State<AppPlaylistPage>
     }
   });
 
+  Widget _locateControl(BuildContext context, {required bool touch}) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: _showLocate,
+      builder: (BuildContext context, bool show, Widget? _) {
+        // The button arrives and leaves with a fade instead of popping in and
+        // out: the page keeps its scroll under the finger, and a control that
+        // appears when the playing row scrolls away is less of an interruption
+        // when it grows in.
+        final bool visible = show && !_selecting;
+        final Widget button = touch
+            ? FloatingActionButton(
+                key: const ValueKey<String>('playlist-locate'),
+                heroTag: null,
+                tooltip: context.tr('定位正在播放'),
+                backgroundColor: AppleSemanticColors.of(context).accent,
+                foregroundColor: Colors.white,
+                onPressed: () => unawaited(_locateCurrent()),
+                child: const Icon(Icons.my_location_rounded, size: 24),
+              )
+            : FloatingActionButton.small(
+                key: const ValueKey<String>('playlist-locate'),
+                heroTag: null,
+                tooltip: context.tr('定位正在播放'),
+                backgroundColor: AppleSemanticColors.of(context).accent,
+                foregroundColor: Colors.white,
+                onPressed: () => unawaited(_locateCurrent()),
+                child: const Icon(Icons.my_location_rounded, size: 20),
+              );
+        return IgnorePointer(
+          ignoring: !visible,
+          child: TweenAnimationBuilder<double>(
+            tween: Tween<double>(end: visible ? 1 : 0),
+            duration: const Duration(milliseconds: 280),
+            // Non-linear both ways: the change is legible at once and then
+            // settles, so a fast scroll does not stack fades.
+            curve: Curves.easeOutCubic,
+            builder: (BuildContext context, double value, Widget? child) {
+              if (value <= 0.001) return const SizedBox.shrink();
+              return Opacity(
+                opacity: value,
+                child: Transform.scale(scale: .9 + .1 * value, child: child),
+              );
+            },
+            child: button,
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final List<Track>? tracks = _tracks;
@@ -502,210 +562,221 @@ class _AppPlaylistPageState extends State<AppPlaylistPage>
         WindowChromeScope.maybeLayoutOf(context)?.inline == true
         ? windowChromeControlTop(kPageBackControlSize)
         : 12;
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 1100),
-        child: Stack(
-          fit: StackFit.expand,
-          children: <Widget>[
-            CustomScrollView(
-              controller: _scroll,
-              slivers: <Widget>[
-                SliverPadding(
-                  padding: EdgeInsets.fromLTRB(
-                    inset,
-                    headerTop + widget.topInset,
-                    inset,
-                    0,
-                  ),
-                  sliver: SliverToBoxAdapter(
-                    child: Column(
-                      key: _headerKey,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        if (widget.onBack != null)
-                          Align(
-                            alignment: Alignment.centerLeft,
-                            child: Padding(
-                              padding: const EdgeInsets.only(bottom: 12),
-                              child: IconButton(
-                                key: const ValueKey('playlist-scroll-back'),
-                                tooltip: context.tr('返回'),
-                                icon: const Icon(Icons.chevron_left_rounded),
-                                onPressed: widget.onBack,
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        // Phones have no side gutter. They keep the touch-sized locator
+        // floating at the trailing corner above the bottom navigation, with
+        // enough tail room in the list for its last song to clear the button.
+        // Wider layouts give the locator its own fixed lane to the right; the
+        // reading column keeps its width and is centred in the space left.
+        final bool mobileLocator = useCompactLayout(
+          widget.state.uiMode,
+          constraints.maxWidth,
+          layoutStyle: widget.state.layoutStyle,
+        );
+        final EdgeInsets safe = MediaQuery.paddingOf(context);
+        final double bottomPadding = safe.bottom;
+        final Widget content = Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: _playlistMaxWidth),
+            child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                CustomScrollView(
+                  controller: _scroll,
+                  slivers: <Widget>[
+                    SliverPadding(
+                      padding: EdgeInsets.fromLTRB(
+                        inset,
+                        headerTop + widget.topInset,
+                        inset,
+                        0,
+                      ),
+                      sliver: SliverToBoxAdapter(
+                        child: Column(
+                          key: _headerKey,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            if (widget.onBack != null)
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: Padding(
+                                  padding: const EdgeInsets.only(bottom: 12),
+                                  child: IconButton(
+                                    key: const ValueKey('playlist-scroll-back'),
+                                    tooltip: context.tr('返回'),
+                                    icon: const Icon(
+                                      Icons.chevron_left_rounded,
+                                    ),
+                                    onPressed: widget.onBack,
+                                  ),
+                                ),
                               ),
+                            AppPlaylistHeader(
+                              playlist:
+                                  widget.state.catalog.devicePlaylists.playlist(
+                                    widget.playlist.id,
+                                  ) ??
+                                  widget.playlist,
+                              compact: compact,
+                              artist: widget.album?.artist,
+                              artistWidget: widget.album == null
+                                  ? null
+                                  : ArtistNameLink(
+                                      state: widget.state,
+                                      artists: widget.album!.artists,
+                                      fallback: widget.album!.artist,
+                                    ),
+                              note: _note ?? widget.album?.note,
+                              noteIsData: _note != null,
+                              onPlay: tracks == null || tracks.isEmpty
+                                  ? null
+                                  : () => widget.state.playQueue(tracks),
+                              onShuffle: tracks == null || tracks.isEmpty
+                                  ? null
+                                  : () => widget.state.playQueue(
+                                      List<Track>.of(tracks)..shuffle(),
+                                    ),
+                              onDownload: tracks == null || tracks.isEmpty
+                                  ? null
+                                  : () => downloadTracks(
+                                      context,
+                                      widget.state,
+                                      tracks,
+                                      folderName: widget.playlist.name,
+                                    ),
                             ),
-                          ),
-                        AppPlaylistHeader(
-                          playlist: widget.state.catalog.devicePlaylists
-                                  .playlist(widget.playlist.id) ??
-                              widget.playlist,
-                          compact: compact,
-                          artist: widget.album?.artist,
-                          artistWidget: widget.album == null
-                              ? null
-                              : ArtistNameLink(
-                                  state: widget.state,
-                                  artists: widget.album!.artists,
-                                  fallback: widget.album!.artist,
+                            const SizedBox(height: 22),
+                            if (_error != null)
+                              AppNotice(
+                                message: _error!,
+                                action: SpringFilledButton(
+                                  onPressed: () =>
+                                      unawaited(_load(force: true)),
+                                  child: const TrText('重试'),
                                 ),
-                          note: _note ?? widget.album?.note,
-                          noteIsData: _note != null,
-                          onPlay: tracks == null || tracks.isEmpty
-                              ? null
-                              : () => widget.state.playQueue(tracks),
-                          onShuffle: tracks == null || tracks.isEmpty
-                              ? null
-                              : () => widget.state.playQueue(
-                                  List<Track>.of(tracks)..shuffle(),
+                              )
+                            else if (tracks == null)
+                              const Padding(
+                                padding: EdgeInsets.symmetric(vertical: 52),
+                                child: Center(
+                                  child: CircularProgressIndicator(),
                                 ),
-                          onDownload: tracks == null || tracks.isEmpty
-                              ? null
-                              : () => downloadTracks(
-                                  context,
-                                  widget.state,
-                                  tracks,
-                                  folderName: widget.playlist.name,
-                                ),
-                        ),
-                        const SizedBox(height: 22),
-                        if (_error != null)
-                          AppNotice(
-                            message: _error!,
-                            action: SpringFilledButton(
-                              onPressed: () => unawaited(_load(force: true)),
-                              child: const TrText('重试'),
-                            ),
-                          )
-                        else if (tracks == null)
-                          const Padding(
-                            padding: EdgeInsets.symmetric(vertical: 52),
-                            child: Center(child: CircularProgressIndicator()),
-                          )
-                        else if (tracks.isEmpty)
-                          const AppNotice(message: '这个歌单还没有可播放的曲目。')
-                        else
-                          AppSectionHeader(
-                            title: '歌曲',
-                            subtitle: '${tracks.length} 首',
-                          ),
-                        const SizedBox(height: 6),
-                      ],
-                    ),
-                  ),
-                ),
-                if (tracks != null && tracks.isNotEmpty)
-                  SliverPadding(
-                    padding: EdgeInsets.symmetric(horizontal: inset),
-                    sliver: SliverList.builder(
-                      itemCount: tracks.length,
-                      itemBuilder: (BuildContext context, int i) => AppTrackRow(
-                        key: ValueKey<String>('playlist-row-$i'),
-                        track: tracks[i],
-                        index: i,
-                        currentIndicator: i == currentIndex
-                            ? CurrentTrackIndicator(state: widget.state)
-                            : null,
-                        selectionMode: _selecting,
-                        selected: _selected.contains(tracks[i].id),
-                        onLongPress: () => _selectTrack(tracks[i], enter: true),
-                        onTap: () => _selecting
-                            ? _selectTrack(tracks[i])
-                            : widget.state.playQueue(tracks, startIndex: i),
-                        onMenuRequested: (Offset position) => showTrackActions(
-                          context,
-                          widget.state,
-                          tracks[i],
-                          position,
+                              )
+                            else if (tracks.isEmpty)
+                              const AppNotice(message: '这个歌单还没有可播放的曲目。')
+                            else
+                              AppSectionHeader(
+                                title: '歌曲',
+                                subtitle: '${tracks.length} 首',
+                              ),
+                            const SizedBox(height: 6),
+                          ],
                         ),
                       ),
                     ),
-                  ),
-                // Leave room for the floating locate button so the last row
-                // can scroll clear of it.
-                SliverToBoxAdapter(
-                  child: SizedBox(
-                    height: 88 + MediaQuery.paddingOf(context).bottom,
-                  ),
+                    if (tracks != null && tracks.isNotEmpty)
+                      SliverPadding(
+                        padding: EdgeInsets.symmetric(horizontal: inset),
+                        sliver: SliverList.builder(
+                          itemCount: tracks.length,
+                          itemBuilder: (BuildContext context, int i) =>
+                              AppTrackRow(
+                                key: ValueKey<String>('playlist-row-$i'),
+                                track: tracks[i],
+                                index: i,
+                                currentIndicator: i == currentIndex
+                                    ? CurrentTrackIndicator(state: widget.state)
+                                    : null,
+                                selectionMode: _selecting,
+                                selected: _selected.contains(tracks[i].id),
+                                onLongPress: () =>
+                                    _selectTrack(tracks[i], enter: true),
+                                onTap: () => _selecting
+                                    ? _selectTrack(tracks[i])
+                                    : widget.state.playQueue(
+                                        tracks,
+                                        startIndex: i,
+                                      ),
+                                onMenuRequested: (Offset position) =>
+                                    showTrackActions(
+                                      context,
+                                      widget.state,
+                                      tracks[i],
+                                      position,
+                                    ),
+                              ),
+                        ),
+                      ),
+                    if (mobileLocator)
+                      // Leave room for the floating locate button so the last row
+                      // can scroll clear of it.
+                      SliverToBoxAdapter(
+                        child: SizedBox(height: 88 + bottomPadding),
+                      ),
+                  ],
                 ),
+                if (_selecting && tracks != null)
+                  Positioned(
+                    left: 12,
+                    right: 12,
+                    bottom: 18 + MediaQuery.paddingOf(context).bottom,
+                    child: TrackBatchBar(
+                      selectedCount: _selected.length,
+                      totalCount: tracks
+                          .map((track) => track.id)
+                          .toSet()
+                          .length,
+                      onSelectAll: () => _selectAll(tracks),
+                      onDownload:
+                          tracks.any(
+                            (track) =>
+                                _selected.contains(track.id) &&
+                                track.isServiceTrack,
+                          )
+                          ? () => unawaited(
+                              downloadTracks(
+                                context,
+                                widget.state,
+                                tracks
+                                    .where(
+                                      (track) => _selected.contains(track.id),
+                                    )
+                                    .toList(),
+                                folderName: widget.playlist.name,
+                              ),
+                            )
+                          : null,
+                      onClose: _closeSelection,
+                    ),
+                  ),
               ],
             ),
-            if (_selecting && tracks != null)
-              Positioned(
-                left: 12,
-                right: 12,
-                bottom: 18 + MediaQuery.paddingOf(context).bottom,
-                child: TrackBatchBar(
-                  selectedCount: _selected.length,
-                  totalCount: tracks.map((track) => track.id).toSet().length,
-                  onSelectAll: () => _selectAll(tracks),
-                  onDownload:
-                      tracks.any(
-                        (track) =>
-                            _selected.contains(track.id) &&
-                            track.isServiceTrack,
-                      )
-                      ? () => unawaited(
-                          downloadTracks(
-                            context,
-                            widget.state,
-                            tracks
-                                .where((track) => _selected.contains(track.id))
-                                .toList(),
-                            folderName: widget.playlist.name,
-                          ),
-                        )
-                      : null,
-                  onClose: _closeSelection,
-                ),
-              ),
+          ),
+        );
+        return Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            Positioned.fill(
+              right: mobileLocator ? 0 : _locateLaneWidth,
+              child: content,
+            ),
             Positioned(
-              right: 18,
-              bottom: 18 + MediaQuery.paddingOf(context).bottom,
-              child: ValueListenableBuilder<bool>(
-                valueListenable: _showLocate,
-                builder: (BuildContext context, bool show, Widget? _) {
-                  // The button arrives and leaves with a fade instead of
-                  // popping in and out: the page keeps its scroll under the
-                  // finger, and a control that appears when the playing row
-                  // scrolls away is less of an interruption when it grows in.
-                  final bool visible = show && !_selecting;
-                  return IgnorePointer(
-                    ignoring: !visible,
-                    child: TweenAnimationBuilder<double>(
-                      tween: Tween<double>(end: visible ? 1 : 0),
-                      duration: const Duration(milliseconds: 280),
-                      // Non-linear both ways: the change is legible at once and
-                      // then settles, so a fast scroll does not stack fades.
-                      curve: Curves.easeOutCubic,
-                      builder:
-                          (BuildContext context, double value, Widget? child) {
-                            if (value <= 0.001) return const SizedBox.shrink();
-                            return Opacity(
-                              opacity: value,
-                              child: Transform.scale(
-                                scale: .9 + .1 * value,
-                                child: child,
-                              ),
-                            );
-                          },
-                      child: FloatingActionButton.small(
-                        key: const ValueKey<String>('playlist-locate'),
-                        heroTag: null,
-                        tooltip: context.tr('定位正在播放'),
-                        backgroundColor: AppleSemanticColors.of(context).accent,
-                        foregroundColor: Colors.white,
-                        onPressed: () => unawaited(_locateCurrent()),
-                        child: const Icon(Icons.my_location_rounded, size: 20),
-                      ),
+              right: mobileLocator ? _mobileLocateInset + safe.right : 0,
+              bottom:
+                  (mobileLocator ? _mobileLocateInset : _desktopLocateBottom) +
+                  bottomPadding,
+              width: mobileLocator ? null : _locateLaneWidth,
+              child: mobileLocator
+                  ? _locateControl(context, touch: true)
+                  : Align(
+                      alignment: Alignment.bottomCenter,
+                      child: _locateControl(context, touch: false),
                     ),
-                  );
-                },
-              ),
             ),
           ],
-        ),
-      ),
+        );
+      },
     );
   }
 }

@@ -118,8 +118,8 @@ independently of those thresholds.
 | 现在就听 | Large title, edge-to-edge featured playlist hero, horizontal recommendation shelf, grouped quick-pick track rows |
 | 资料库 | Large title, local music card, 收藏的专辑 entry, owned playlists, recommendation grid with 2–6 adaptive columns |
 | 收藏的专辑 | Large title with the collection count and a refresh, capsule search field, adaptive cover grid that pages as it scrolls and offers a sign-in state for guests |
-| 我喜欢 | Playlist hero and grouped track list, guest sign-in state; the shared playlist page's floating locate-current button |
-| 歌单详情 | Album-style hero, metadata and play/shuffle controls, grouped track list, floating locate-current-track button |
+| 我喜欢 | Playlist hero and grouped track list, guest sign-in state; the shared playlist page's locate-current button, in its own right-hand desktop gutter and as a touch-sized floating button on phones |
+| 歌单详情 | Album-style hero, metadata and play/shuffle controls, grouped track list; the locate-current track button never covers the duration column on desktop |
 | 搜索 | Capsule search field, artist/search result sections, track rows and playlist grid |
 | 设置 | iOS inset grouped cards: interface, appearance, playback, interaction, lyrics, scrolling, performance, account, about |
 | 登录 | Apple sheet card, QR code, status messaging, Cookie mode |
