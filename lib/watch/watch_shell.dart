@@ -11,6 +11,7 @@ import '../local/local_music_page.dart' show runLocalImport;
 import '../state/app_state.dart';
 import '../ui/search_page.dart' show CatalogSearchSession, SearchSourcePicker;
 import '../widgets/accessible_controls.dart';
+import '../widgets/apple_ui.dart' show AppleSearchField;
 import '../widgets/current_track_indicator.dart';
 import '../widgets/plate_art.dart';
 import 'watch_shape_list.dart';
@@ -925,25 +926,34 @@ class _WatchShellState extends State<WatchShell>
     ValueChanged<String>? onChanged,
     ValueChanged<String>? onSubmitted,
     Key? key,
-  }) => TextField(
-    key: key,
-    controller: controller,
-    keyboardType: type,
-    textInputAction: action,
-    onChanged: onChanged,
-    onSubmitted: onSubmitted,
-    style: const TextStyle(fontSize: 13),
-    scrollPadding: const EdgeInsets.all(28),
-    decoration: InputDecoration(
-      hintText: context.tr(hint),
-      labelText: context.tr(hint),
-      isDense: true,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(14 * AppleShape.scaleOf(context)),
+  }) {
+    final decoration = action == TextInputAction.search
+        ? AppleSearchField.decorationOf(context)
+        : InputDecoration(
+            border: OutlineInputBorder(
+              borderRadius: AppleShape.radiusOf(context, 14),
+            ),
+          );
+    return TextField(
+      key: key,
+      controller: controller,
+      keyboardType: type,
+      textInputAction: action,
+      onChanged: onChanged,
+      onSubmitted: onSubmitted,
+      style: const TextStyle(fontSize: 13),
+      scrollPadding: const EdgeInsets.all(28),
+      decoration: decoration.copyWith(
+        hintText: context.tr(hint),
+        labelText: context.tr(hint),
+        isDense: true,
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: 10,
+        ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget _watchMessage(String text, {bool isData = false}) => Center(
     child: Text(

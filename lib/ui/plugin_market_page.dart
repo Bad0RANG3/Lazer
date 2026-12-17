@@ -186,7 +186,7 @@ class _PluginMarketViewState extends State<PluginMarketView>
               padding: const EdgeInsets.fromLTRB(0, 12, 0, 16),
             ),
             TextField(
-              decoration: InputDecoration(
+              decoration: AppleSearchField.decorationOf(context).copyWith(
                 prefixIcon: const Icon(Icons.search_rounded),
                 hintText: context.tr('搜索插件'),
               ),

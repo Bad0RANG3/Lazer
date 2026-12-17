@@ -7,6 +7,9 @@ import 'package:lazer_nextgen/data/catalog.dart';
 import 'package:lazer_nextgen/data/models.dart';
 import 'package:lazer_nextgen/state/app_state.dart';
 import 'package:lazer_nextgen/theme/apple_design.dart';
+import 'package:lazer_nextgen/theme/lazer_theme.dart';
+import 'package:lazer_nextgen/theme/shape_scale.dart';
+import 'package:lazer_nextgen/tv/tv_mode.dart';
 import 'package:lazer_nextgen/ui/search_page.dart';
 import 'package:lazer_nextgen/ui/settings_page.dart';
 import 'package:lazer_nextgen/widgets/apple_ui.dart';
@@ -184,6 +187,51 @@ void main() {
       },
     );
   }
+
+  testWidgets('search borders follow manual and theme corners live', (
+    tester,
+  ) async {
+    const ui = LazerThemeTokens(groupedCardRadius: 7);
+    final theme = buildAppleTheme(ui: ui);
+    final controller = TextEditingController();
+    addTearDown(controller.dispose);
+    final field = AppleSearchField(controller: controller, onChanged: (_) {});
+
+    for (final px in <double?>[0, 8, 24, null]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          showSemanticsDebugger: false,
+          theme: theme,
+          home: Scaffold(
+            body: AppleShape(
+              scale: px == null ? ui.cornerScale : AppleShape.scaleOfPx(px),
+              cardPx: px ?? 24,
+              manual: px != null,
+              child: field,
+            ),
+          ),
+        ),
+      );
+      final expected = BorderRadius.circular(px ?? ui.groupedCardRadius);
+      final input = tester.widget<InputDecorator>(find.byType(InputDecorator));
+      final decoration = input.decoration;
+      for (final border in [
+        decoration.border,
+        decoration.enabledBorder,
+        decoration.focusedBorder,
+      ]) {
+        expect((border as OutlineInputBorder).borderRadius, expected);
+      }
+      expect(
+        decoration.focusedBorder?.borderSide,
+        theme.inputDecorationTheme.focusedBorder?.borderSide,
+      );
+      final highlight = tester.widget<TvFocusHighlight>(
+        find.byType(TvFocusHighlight),
+      );
+      expect(highlight.borderRadius, expected);
+    }
+  });
 
   testWidgets('search clear works without a custom callback', (tester) async {
     final controller = TextEditingController(text: 'something');

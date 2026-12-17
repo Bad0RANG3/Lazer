@@ -659,8 +659,7 @@ class _EmptyHatch extends CustomPainter {
   bool shouldRepaint(_EmptyHatch old) => color != old.color;
 }
 
-/// Search input shared by the catalogue and Settings. The active skin's
-/// input decoration supplies the fill, corners and focus border for both.
+/// Search input shared by the catalogue, album library and Settings.
 class AppleSearchField extends StatefulWidget {
   const AppleSearchField({
     super.key,
@@ -688,6 +687,25 @@ class AppleSearchField extends StatefulWidget {
   /// Optional minimum height for an album toolbar or a ten-foot TV layout.
   final double? height;
   final TextInputAction textInputAction;
+
+  static BorderRadius _radiusOf(BuildContext context) => BorderRadius.circular(
+    AppleShape.cardRadiusOf(context, LazerThemeTokens.of(context)),
+  );
+
+  /// Use the radius shown in Settings while keeping the skin's focus stroke.
+  static InputDecoration decorationOf(BuildContext context) {
+    final radius = _radiusOf(context);
+    final theme = InputDecorationTheme.of(context);
+    InputBorder? rounded(InputBorder? border) => border is OutlineInputBorder
+        ? border.copyWith(borderRadius: radius)
+        : border;
+
+    return InputDecoration(
+      border: rounded(theme.border ?? const OutlineInputBorder()),
+      enabledBorder: rounded(theme.enabledBorder),
+      focusedBorder: rounded(theme.focusedBorder),
+    );
+  }
 
   @override
   State<AppleSearchField> createState() => _AppleSearchFieldState();
@@ -748,7 +766,9 @@ class _AppleSearchFieldState extends State<AppleSearchField> {
 
   @override
   Widget build(BuildContext context) {
+    final decoration = AppleSearchField.decorationOf(context);
     return TvFocusHighlight(
+      borderRadius: AppleSearchField._radiusOf(context),
       child: ValueListenableBuilder<TextEditingValue>(
         valueListenable: widget.controller,
         builder: (context, value, _) => TextField(
@@ -758,7 +778,7 @@ class _AppleSearchFieldState extends State<AppleSearchField> {
           onChanged: widget.onChanged,
           onSubmitted: widget.onSubmitted,
           textInputAction: widget.textInputAction,
-          decoration: InputDecoration(
+          decoration: decoration.copyWith(
             constraints: widget.height == null
                 ? null
                 : BoxConstraints(minHeight: widget.height!),

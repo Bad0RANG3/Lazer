@@ -362,10 +362,11 @@ class _DeveloperConsoleViewState extends State<DeveloperConsoleView>
                         padding: const EdgeInsets.symmetric(vertical: 8),
                         child: TextField(
                           controller: _filter,
-                          decoration: InputDecoration(
-                            labelText: context.tr('筛选日志'),
-                            prefixIcon: const Icon(Icons.search_rounded),
-                          ),
+                          decoration: AppleSearchField.decorationOf(context)
+                              .copyWith(
+                                labelText: context.tr('筛选日志'),
+                                prefixIcon: const Icon(Icons.search_rounded),
+                              ),
                         ),
                       )
                     else
