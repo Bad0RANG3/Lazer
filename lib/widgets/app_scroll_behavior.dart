@@ -150,6 +150,8 @@ class _WheelMomentum extends StatefulWidget {
 class _WheelMomentumState extends State<_WheelMomentum>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   Ticker? _ticker;
+  ScrollPositionWithSingleContext? _trackingPosition;
+  _WheelMomentumActivity? _activity;
   double _velocity = 0;
   Duration _last = Duration.zero;
   bool _visible = true;
@@ -175,27 +177,46 @@ class _WheelMomentumState extends State<_WheelMomentum>
     if (!_lifecycleVisible) _stop();
   }
 
-  ScrollPosition? get _position {
+  ScrollPositionWithSingleContext? get _position {
     final controller = widget.details.controller;
-    return controller != null && controller.positions.length == 1
-        ? controller.position
-        : null;
+    if (controller == null || controller.positions.length != 1) return null;
+    final position = controller.position;
+    return position is ScrollPositionWithSingleContext ? position : null;
   }
 
   void _stop() {
     _ticker?.stop();
     _velocity = 0;
     _last = Duration.zero;
+    final position = _position ?? _trackingPosition;
+    final activity = _activity;
+    _trackingPosition = null;
+    _activity = null;
+    // setPixels is only legal while a scrolling activity owns the position.
+    // End that activity once, rather than emitting a start/end pair for every
+    // animated frame as jumpTo does.
+    if (position != null &&
+        activity != null &&
+        activity.isAlive &&
+        identical(activity.delegate, position)) {
+      position.goIdle();
+    }
   }
 
   void _tick(Duration elapsed) {
     final dt = (elapsed - _last).inMicroseconds / 1e6;
     _last = elapsed;
     final position = _position;
-    if (position == null || _velocity.abs() < 5) {
+    final activity = _activity;
+    if (position == null ||
+        activity == null ||
+        !activity.isAlive ||
+        !identical(activity.delegate, position) ||
+        _velocity.abs() < 5) {
       _stop();
       return;
     }
+    _trackingPosition = position;
     if (dt <= 0 || dt > 0.1) return;
     final native = ScrollMotion.isNative(
       retention: widget.retention,
@@ -211,8 +232,10 @@ class _WheelMomentumState extends State<_WheelMomentum>
       _stop();
       return;
     }
-    position.jumpTo(next);
+    position.setPixels(next);
     _velocity *= factor;
+    activity.velocity = _velocity;
+    if (_velocity.abs() < 5) _stop();
   }
 
   void _wheel(PointerSignalEvent event) {
@@ -259,12 +282,27 @@ class _WheelMomentumState extends State<_WheelMomentum>
         return;
       }
       final consumed = position.pixels - before;
-      position.jumpTo(before);
       _velocity = ScrollMotion.addWheelImpulse(
         _velocity,
         consumed,
         acceleration: widget.acceleration,
       );
+      final activity = _activity;
+      if (activity == null ||
+          !activity.isAlive ||
+          !identical(activity.delegate, position)) {
+        final nextActivity = _WheelMomentumActivity(position)
+          ..velocity = _velocity;
+        _activity = nextActivity;
+        position.beginActivity(nextActivity);
+      } else {
+        activity.velocity = _velocity;
+      }
+      // The synchronous step only probed what this viewport would consume.
+      // Put it back inside our own activity, without jumpTo's intermediate
+      // idle and end notification.
+      position.setPixels(before);
+      _trackingPosition = position;
       final ticker = _ticker;
       if (ticker != null && !ticker.isActive) {
         _last = Duration.zero;
@@ -276,6 +314,9 @@ class _WheelMomentumState extends State<_WheelMomentum>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _trackingPosition = null;
+    _activity = null;
+    _ticker?.stop();
     _ticker?.dispose();
     _ticker = null;
     super.dispose();
@@ -287,4 +328,28 @@ class _WheelMomentumState extends State<_WheelMomentum>
     onPointerDown: (_) => _stop(),
     child: widget.child,
   );
+}
+
+/// A real scroll activity keeps the viewport in its scrolling state for the
+/// whole momentum glide. Driving it through [ScrollPosition.setPixels] sends
+/// one update per presented frame; a jump per tick instead idles the viewport
+/// and dispatches a complete start/update/end cycle at display refresh rate.
+class _WheelMomentumActivity extends ScrollActivity {
+  _WheelMomentumActivity(super.delegate);
+
+  bool isAlive = true;
+  @override
+  double velocity = 0;
+
+  @override
+  void dispose() {
+    isAlive = false;
+    super.dispose();
+  }
+
+  @override
+  bool get isScrolling => true;
+
+  @override
+  bool get shouldIgnorePointer => false;
 }
