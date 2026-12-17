@@ -22,7 +22,7 @@ class LyricSpring {
     : value = position,
       target = position,
       _params = params ?? const LyricSpringParams() {
-    _solver = (_) => target;
+    _solver = (_) => position;
     _arrived = true;
   }
   double value;
@@ -62,8 +62,23 @@ class LyricSpring {
     target = position;
     value = position;
     _queued = null;
-    _solver = (_) => target;
+    _solver = (_) => position;
     _arrived = true;
+  }
+
+  /// Moves the whole trajectory by [delta] without changing its motion.
+  ///
+  /// A layout that only grows or shrinks around the focused line should carry
+  /// already-settled and in-flight rows along with it. Retargeting each row
+  /// would restart the solver (and its ticker) for what is a rigid translation.
+  void shiftBy(double delta) {
+    if (delta == 0) return;
+    final previous = _solver;
+    value += delta;
+    target += delta;
+    _solver = (time) => previous(time) + delta;
+    final queued = _queued;
+    if (queued != null) _queued = (queued.$1, queued.$2 + delta);
   }
 
   void setTarget(double position, {double delay = 0}) {
