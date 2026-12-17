@@ -843,6 +843,8 @@ class _LyricViewportState extends State<LyricViewport>
         scaler == _textScaler) {
       return;
     }
+    final double previousHeight = _size.height;
+    final int previousActive = _active;
     final needsMeasure =
         replaced ||
         typographyChanged ||
@@ -869,6 +871,20 @@ class _LyricViewportState extends State<LyricViewport>
     }
     _paintPosition = widget.state.precisePosition;
     _active = _activeAt(_paintPosition);
+    // A reveal animation changes only the available height. Re-solving every
+    // visible spring against the new height on each of those frames restarted
+    // the position ticker and kept every row chasing an equilibrium that was
+    // itself moving. The focused row is anchored to the viewport's 35% line;
+    // moving the whole sheet with the new anchor is exact, rigid, and leaves
+    // in-flight line transitions untouched.
+    final bool rigidHeightChange =
+        !needsMeasure &&
+        !replaced &&
+        !_manual &&
+        _ys.isNotEmpty &&
+        previousHeight > 0 &&
+        _active == previousActive &&
+        previousHeight != size.height;
     if (needsMeasure) {
       _heightGeneration++;
       final measuredIndices = <int>{};
@@ -910,6 +926,15 @@ class _LyricViewportState extends State<LyricViewport>
     }
     if (_manual) {
       _setOffset(_offset);
+    } else if (rigidHeightChange) {
+      final double delta = (size.height - previousHeight) * 0.35;
+      for (final spring in _ys) {
+        spring.shiftBy(delta);
+      }
+      // The LayoutBuilder itself rebuilds the position stack with this layout
+      // pass; notifying _frames here would mark it dirty during layout. Blur
+      // distances are unchanged because both the rows and the focus line
+      // moved by the same delta.
     } else {
       _targets(stagger: false);
       if (replaced) {
