@@ -242,6 +242,10 @@ class NativeAudioEngine
   final AudioStreamCache _cache;
   LazerDeviceSettings _deviceSettings;
   StreamSubscription<String>? _usbDetachSubscription;
+  StreamSubscription<double>? _usbVolumeSubscription;
+  String? _activeUsbPath;
+  double _usbMediaGain = 1;
+  int _usbGainRevision = 0;
   bool _usbConnectionsOpened = false;
   bool _nativeDestroyed = false;
   bool _creationInDoubt = false;
@@ -843,6 +847,12 @@ class NativeAudioEngine
     if (focus != null && !await focus()) {
       throw StateError('Audio session activation denied');
     }
+    if (_activeUsbPath != null &&
+        !_disposed &&
+        generation == _generation &&
+        request == _transportRequest) {
+      await _watchUsbVolume(address, generation, request);
+    }
     if (!_sourceLoaded ||
         _disposed ||
         generation != _generation ||
@@ -852,17 +862,21 @@ class NativeAudioEngine
     final int status = _status(
       await _callWorker(LazerWorkerOp.play, [address]),
     );
+    if (generation != _generation || request != _transportRequest) return;
     if (status != lazerAudioOk) {
+      _stopUsbVolumeWatch();
       throw StateError('lazer-audio: play failed ($status): ${lastError()}');
     }
   }
 
   @override
-  Future<void> pause() async {
-    ++_transportRequest;
+  Future<void> pause() => _pause(++_transportRequest);
+
+  Future<void> _pause(int request) async {
     final int? address = _engineAddressOrNull;
     if (address == null) return;
     await _callWorker(LazerWorkerOp.pause, [address]);
+    if (request == _transportRequest) _stopUsbVolumeWatch();
   }
 
   @override
@@ -912,9 +926,10 @@ class NativeAudioEngine
       _volumeNotice = null;
       return;
     }
-    final int status = _status(
-      await _callWorker(LazerWorkerOp.setVolume, <Object?>[address, requested]),
-    );
+    final liveUsb = _activeUsbPath != null && _sourceLoaded;
+    final int status = liveUsb
+        ? _setLiveUsbVolume(address, requested)
+        : await _writeVolume(address, requested);
     if (status == lazerAudioOk) {
       _volume = requested;
       _volumeNotice = null;
@@ -924,6 +939,106 @@ class NativeAudioEngine
     // the mixer and the UI agree; the app reports the refusal instead of
     // persisting a level that is not being played.
     _volumeNotice = lastError();
+    if (liveUsb && requested < _volume) {
+      await _stopForUsbVolumeRefusal();
+    }
+  }
+
+  // Keep the app slider and its saved value independent of Android's media keys.
+  // The active route can differ from the selection queued for the next open.
+  Future<int> _writeVolume(int address, double volume) async => _status(
+    await _callWorker(LazerWorkerOp.setVolume, <Object?>[
+      address,
+      volume * _usbMediaGain,
+    ]),
+  );
+
+  // Native setVolume uses try_lock and publishes the gain atomically. A mute
+  // must not wait behind a worker decoding the next track over the network.
+  int _setLiveUsbVolume(int address, double volume) => _api.setVolume(
+    Pointer<Void>.fromAddress(address),
+    volume * _usbMediaGain,
+  );
+
+  Future<void> _watchUsbVolume(int address, int generation, int request) async {
+    final usb = AndroidUsbAudio.instance;
+    _usbVolumeSubscription ??= usb.mediaGainChanges.listen(_onUsbGainChanged);
+    final revision = _usbGainRevision;
+    bool current() =>
+        !_disposed &&
+        _sourceLoaded &&
+        generation == _generation &&
+        request == _transportRequest &&
+        _activeUsbPath != null;
+    try {
+      final gain = await usb.watchMediaVolume();
+      if (!current() || revision != _usbGainRevision) return;
+      _usbMediaGain = gain;
+      if (_setLiveUsbVolume(address, _volume) != lazerAudioOk) {
+        throw AudioOutputRefused(
+          'USB output cannot apply the media volume',
+          kind: AudioFailureKind.volume,
+        );
+      }
+    } catch (_) {
+      if (!current()) return;
+      _stopUsbVolumeWatch();
+      rethrow;
+    }
+  }
+
+  Future<void> _onUsbGainChanged(double gain) async {
+    final address = _engineAddressOrNull;
+    if (address == null ||
+        _activeUsbPath == null ||
+        _usbVolumeSubscription == null) {
+      return;
+    }
+    ++_usbGainRevision;
+    _usbMediaGain = gain;
+    try {
+      if (_setLiveUsbVolume(address, _volume) == lazerAudioOk) return;
+    } catch (error) {
+      debugPrint('lazer-audio: USB media volume failed: $error');
+    }
+    await _stopForUsbVolumeRefusal();
+  }
+
+  Future<void> _stopForUsbVolumeRefusal() async {
+    // A strict bit-perfect session may reject attenuation. Never keep playing
+    // at the previous level after the listener turns the volume down.
+    final generation = _generation;
+    final request = ++_transportRequest;
+    for (final reader in _preparingReaders) {
+      reader.cancel();
+    }
+    try {
+      await _pause(request);
+    } catch (error) {
+      debugPrint('lazer-audio: pausing USB output failed: $error');
+    } finally {
+      if (!_disposed &&
+          generation == _generation &&
+          request == _transportRequest &&
+          _sourceLoaded) {
+        _reportFailure(
+          'USB output refused attenuation',
+          AudioFailureKind.volume,
+        );
+      }
+    }
+  }
+
+  void _stopUsbVolumeWatch() {
+    final subscription = _usbVolumeSubscription;
+    if (subscription == null) return;
+    _usbVolumeSubscription = null;
+    unawaited(subscription.cancel());
+    unawaited(
+      AndroidUsbAudio.instance.stopMediaVolume().catchError((Object error) {
+        debugPrint('lazer-audio: stopping USB media volume failed: $error');
+      }),
+    );
   }
 
   @override
@@ -970,6 +1085,11 @@ class NativeAudioEngine
     }
   }
 
+  /// Retains an unplugged USB selection until the next source open.
+  void deferDeviceSettings(LazerDeviceSettings settings) {
+    _deviceSettings = settings;
+  }
+
   /// Replaces the output settings for the next opened source.
   ///
   /// Exclusive mode, bit-perfect streaming and DSD policy are negotiated when a
@@ -979,13 +1099,13 @@ class NativeAudioEngine
     _deviceSettings = settings;
     final int? address = _engineAddressOrNull;
     if (address == null) return;
-    final String? token = await _resolveDeviceToken(settings);
+    final resolved = await _resolveDeviceToken(settings);
     if (_disposed || !identical(settings, _deviceSettings)) return;
     final int status = _status(
       await _callWorker(LazerWorkerOp.setDevice, <Object?>[
         address,
         ...settings.toDeviceMessage(),
-        token,
+        resolved.token,
       ]),
     );
     // A running source applies the selection on its next open. Every other
@@ -997,12 +1117,14 @@ class NativeAudioEngine
     }
   }
 
-  Future<String?> _resolveDeviceToken(LazerDeviceSettings settings) async {
+  Future<({String? path, String? token})> _resolveDeviceToken(
+    LazerDeviceSettings settings,
+  ) async {
     final String? token = settings.deviceToken;
     if (defaultTargetPlatform != TargetPlatform.android ||
         token == null ||
         !token.startsWith('android-usb')) {
-      return token;
+      return (path: null, token: token);
     }
     if (!_api.supportsAndroidUsb) {
       throw UnsupportedError(
@@ -1011,14 +1133,19 @@ class NativeAudioEngine
     }
     final usb = AndroidUsbAudio.instance;
     final int generation = _generation;
-    final String resolved = await usb.resolveDeviceId(token);
+    final ({String path, String token}) resolved;
+    try {
+      resolved = await usb.openDevice(token);
+    } catch (error) {
+      throw AudioOutputRefused('Could not open the selected USB DAC: $error');
+    }
     _usbConnectionsOpened = true;
     if (_disposed || settings.deviceToken != _deviceSettings.deviceToken) {
       // Android caches one connection per device. A superseded request can
       // resolve to the FD still used by the current native output, so retain it
       // until native destruction. A permission result arriving after destruction
       // is too late for shutdown's closeAll and must release its connection here.
-      if (_nativeDestroyed) await usb.releaseDevice(token);
+      if (_nativeDestroyed) await usb.releaseDevice(resolved.path);
       throw StateError('The USB output request was cancelled.');
     }
     if (generation != _generation) {
@@ -1027,7 +1154,7 @@ class NativeAudioEngine
       throw StateError('The USB output request was superseded.');
     }
     _usbDetachSubscription ??= usb.detachedDevices.listen((deviceId) {
-      if (!_disposed && deviceId == _deviceSettings.deviceToken) {
+      if (!_disposed && deviceId == _activeUsbPath) {
         _reportFailure(
           'The USB audio device was disconnected.',
           AudioFailureKind.device,
@@ -1114,6 +1241,7 @@ class NativeAudioEngine
       }
     }
     if ((_ownershipFaulted || _shutdownStarted) && !_nativeDestroyed) return;
+    _clearUsbOutput();
     // A stop retires every source of the generation it names, so a reader that
     // was deferred for lack of proof can be dropped now; an install only
     // retires the generations before it.
@@ -1185,6 +1313,7 @@ class NativeAudioEngine
 
   Future<void> _shutdownImpl() async {
     _shutdownStarted = true;
+    _clearUsbOutput();
     _logTimer?.cancel();
     _drainLogs();
     _disposed = true;
@@ -1416,6 +1545,7 @@ class NativeAudioEngine
         final String message =
             'lazer-audio could not open source ($status): $detail';
         final bool directOutput =
+            _activeUsbPath != null ||
             _deviceSettings.bitPerfect ||
             (_deviceSettings.dsdAttempts.length == 1 &&
                 _deviceSettings.dsdOutputMode !=
@@ -1527,7 +1657,7 @@ class NativeAudioEngine
   /// attempt of the auto chain.
   Future<void> _applyOutputSettings(int address, {int? dsdOverride}) async {
     final LazerDeviceSettings settings = _deviceSettings;
-    final String? token = await _resolveDeviceToken(settings);
+    final resolved = await _resolveDeviceToken(settings);
     if (_disposed) return;
     final List<Object?> message = settings.toDeviceMessage();
     if (dsdOverride != null) message[5] = dsdOverride;
@@ -1535,7 +1665,7 @@ class NativeAudioEngine
       await _callWorker(LazerWorkerOp.setDevice, <Object?>[
         address,
         ...message,
-        token,
+        resolved.token,
       ]),
     );
     int status = await apply();
@@ -1559,6 +1689,20 @@ class NativeAudioEngine
         'Output settings were refused ($status): ${lastError()}',
       );
     }
+    _clearUsbOutput();
+    if (resolved.path != null) {
+      _activeUsbPath = resolved.path;
+      _usbMediaGain = 0;
+      final gain = await AndroidUsbAudio.instance.mediaGain();
+      if (_disposed) return;
+      _usbMediaGain = gain;
+      if (settings.bitPerfect && _volume * gain < 0.999999) {
+        throw AudioOutputRefused(
+          'Bit-perfect USB output cannot apply the media volume',
+          kind: AudioFailureKind.volume,
+        );
+      }
+    }
     // Leaving a strict track queues a normal output policy, but the old stream
     // still refuses DSP until it is stopped above. Replay that refused request
     // here so the next ordinary track restores the user's saved EQ and gain.
@@ -1579,14 +1723,18 @@ class NativeAudioEngine
         _pendingDspSettings = null;
       }
     }
-    final int volumeStatus = _status(
-      await _callWorker(LazerWorkerOp.setVolume, <Object?>[address, _volume]),
-    );
+    final int volumeStatus = await _writeVolume(address, _volume);
     if (volumeStatus != lazerAudioOk) {
       throw AudioOutputRefused(
         'Volume settings were refused ($volumeStatus): ${lastError()}',
       );
     }
+  }
+
+  void _clearUsbOutput() {
+    _stopUsbVolumeWatch();
+    _activeUsbPath = null;
+    _usbMediaGain = 1;
   }
 
   /// Prepares [url] as the successor inside the running output session.
@@ -2249,6 +2397,7 @@ class NativeAudioEngine
 
   void _finishSource() {
     if (_completionSent) return;
+    _stopUsbVolumeWatch();
     _completionSent = true;
     _pendingSeek = null;
     final Duration? total = _duration;
@@ -2258,6 +2407,7 @@ class NativeAudioEngine
 
   void _reportFailure(String message, AudioFailureKind kind) {
     if (_completionSent) return;
+    _stopUsbVolumeWatch();
     _completionSent = true;
     _sourceLoaded = false;
     // The callback may arrive while a paused/preloaded source has no AppState

@@ -19,6 +19,10 @@ class AndroidUsbAudioDevice {
   final int productId;
   final bool hasPermission;
 
+  // Android assigns a new bus address on reconnect. This identifies a model,
+  // so it can only select a device when exactly one matching DAC is present.
+  String get modelId => 'android-usb:model:$vendorId:$productId';
+
   factory AndroidUsbAudioDevice.fromMap(Map<Object?, Object?> map) =>
       AndroidUsbAudioDevice(
         id: map['id'] as String,
@@ -30,7 +34,7 @@ class AndroidUsbAudioDevice {
 }
 
 /// Owns the Android permission/connection bridge. Persistent device settings use
-/// `android-usb:<deviceName>`; ephemeral FD tokens must never be saved. Resolve
+/// a model or a legacy device path. Ephemeral FD tokens must never be saved. Resolve
 /// immediately before passing settings to the native engine. PCM never crosses
 /// this channel: the native render thread writes directly through libusb.
 class AndroidUsbAudio {
@@ -38,8 +42,15 @@ class AndroidUsbAudio {
     : _channel =
           channel ?? const MethodChannel('dev.naominet.lazer/usb_audio') {
     _channel.setMethodCallHandler((call) async {
-      if (call.method == 'detached' && call.arguments is String) {
-        _detached.add(call.arguments as String);
+      switch (call.method) {
+        case 'detached':
+          if (call.arguments is String) _detached.add(call.arguments as String);
+          _deviceChanges.add(null);
+        case 'attached':
+        case 'devicesChanged':
+          _deviceChanges.add(null);
+        case 'mediaGain':
+          _mediaGain.add(_safeGain(call.arguments));
       }
     });
   }
@@ -50,7 +61,23 @@ class AndroidUsbAudio {
 
   final MethodChannel _channel;
   final _detached = StreamController<String>.broadcast();
+  final _deviceChanges = StreamController<void>.broadcast();
+  final _mediaGain = StreamController<double>.broadcast();
   Stream<String> get detachedDevices => _detached.stream;
+  Stream<void> get deviceChanges => _deviceChanges.stream;
+  Stream<double> get mediaGainChanges => _mediaGain.stream;
+
+  static double _safeGain(Object? gain) =>
+      gain is num && gain.isFinite ? gain.clamp(0, 1).toDouble() : 0;
+
+  Future<double> mediaGain() async =>
+      _safeGain(await _channel.invokeMethod<Object?>('mediaGain'));
+
+  Future<double> watchMediaVolume() async =>
+      _safeGain(await _channel.invokeMethod<Object?>('watchMediaVolume'));
+
+  Future<void> stopMediaVolume() =>
+      _channel.invokeMethod<void>('stopMediaVolume');
 
   Future<List<AndroidUsbAudioDevice>> listDevices() async {
     final devices = await _channel.invokeListMethod<Object?>('listDevices');
@@ -60,20 +87,36 @@ class AndroidUsbAudio {
     ];
   }
 
-  Future<String> resolveDeviceId(String deviceId) async {
+  Future<String> _devicePath(String deviceId) async {
+    if (!deviceId.startsWith('android-usb:model:')) return deviceId;
+    final candidates = await listDevices();
+    final matches = candidates.where((device) => device.modelId == deviceId);
+    if (matches.length != 1) {
+      throw StateError(
+        'Select a connected USB DAC with an unambiguous identity',
+      );
+    }
+    return matches.single.id;
+  }
+
+  Future<String> resolveDeviceId(String deviceId) async =>
+      (await openDevice(deviceId)).token;
+
+  Future<({String path, String token})> openDevice(String deviceId) async {
     if (deviceId.startsWith('android-usb-fd:')) {
       throw StateError(
         'USB connection tokens cannot be reused as device settings',
       );
     }
-    if (!isUsbDeviceId(deviceId)) return deviceId;
+    if (!isUsbDeviceId(deviceId)) return (path: deviceId, token: deviceId);
+    final path = await _devicePath(deviceId);
     final token = await _channel.invokeMethod<String>('openDevice', {
-      'id': deviceId,
+      'id': path,
     });
     if (token == null || !RegExp(r'^android-usb-fd:[0-9]+$').hasMatch(token)) {
       throw StateError('Android USB did not return a live connection');
     }
-    return token;
+    return (path: path, token: token);
   }
 
   /// Call after the native engine has closed the device. A subsequent resolve

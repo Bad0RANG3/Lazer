@@ -21,6 +21,8 @@ int ClaimedInterfaceCount();
 int ClockSetCount();
 int StreamingAlternate();
 void SetFakeStreamingFormat(std::uint8_t, std::uint8_t);
+void SetFakeDataTransferCompletionBudget(int);
+int PendingDataTransferCount();
 std::vector<unsigned char> CapturedOutputBytes();
 }
 using namespace lazer::audio;
@@ -64,14 +66,17 @@ void SuccessfulOutput(int rate, int bits, int bytes, int sourceBits = 0) {
     source.sampleRate = rate; source.channels = 2; source.bitsPerSample = sourceBits ? sourceBits : bits;
     source.lossless = source.integerPcm = source.decoderFormatMatchesStream = source.canonicalChannelLayout = true;
     request.bitPerfect = true;
+    request.pcmVolume = std::make_shared<std::atomic<double>>(0.25);
     request.desired.sampleRate = rate;
     request.desired.channels = source.channels;
     AudioOutputSession facts;
     std::string error;
-    Check(output->open(request, source, facts, error, nullptr) == LazerAudioOk, error.c_str());
+    const int opened = output->open(request, source, facts, error, nullptr);
+    Check(opened == LazerAudioOk, error.c_str());
     Check(facts.exclusive && facts.target.sampleRate == rate && facts.target.bitsPerSample == bits &&
         facts.target.containerBitsPerSample == bytes * 8, "negotiated PCM facts are inaccurate");
     Check(facts.target.preservesIntegerPcm(source), "exact source precision was lost");
+    Check(!facts.appliesPcmVolume, "strict PCM must bypass packet gain");
     Check(ClaimedInterfaceCount() == 2 && ClockSetCount() == 1 && StreamingAlternate() == 1,
         "output opened without claiming interfaces, setting clock, or setting alternate");
     std::vector<std::uint8_t> pcm(256 * 2 * bytes);
@@ -92,6 +97,70 @@ void SuccessfulOutput(int rate, int bits, int bytes, int sourceBits = 0) {
     output->close();
     Check(ClaimedInterfaceCount() == 0 && StreamingAlternate() == 0, "USB claims leaked after close");
 }
+void LivePcmVolume(int bits, int bytes) {
+    ResetFakeLibusbState();
+    SetFakeStreamingFormat(static_cast<std::uint8_t>(bytes), static_cast<std::uint8_t>(bits));
+    SetFakeDataTransferCompletionBudget(0);
+    DummyFd fd;
+    auto output = createAndroidUsbAudioOutput();
+    auto gain = std::make_shared<std::atomic<double>>(1.0);
+    AudioOutputRequest request;
+    request.deviceId = "android-usb-fd:" + std::to_string(fd.fd);
+    request.pcmVolume = gain;
+    request.desired.sampleRate = 48000;
+    StreamDescription source;
+    source.sampleRate = 48000;
+    source.channels = 2;
+    source.bitsPerSample = bits;
+    AudioOutputSession facts;
+    std::string error;
+    const int opened = output->open(request, source, facts, error, nullptr);
+    Check(opened == LazerAudioOk, error.c_str());
+    Check(facts.appliesPcmVolume && facts.deadlinePaddingFrames, "USB did not take ownership of final PCM gain/padding");
+    Check(facts.bufferFrames == 1920 && output->writableFrames(error) == facts.bufferFrames,
+        "USB write-ahead must be bounded by the requested playback buffer");
+    const auto waitForTransfers = [&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (PendingDataTransferCount() < 4 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Check(PendingDataTransferCount() == 4, "expected four pending OUT transfers");
+    };
+    waitForTransfers();
+    // A single 4 ms transfer, with positive and negative left-justified samples.
+    constexpr int frames = 192;
+    std::vector<unsigned char> pcm(frames * 2 * bytes, 0);
+    auto expected = pcm;
+    for (int frame = 0; frame < frames; ++frame) {
+        const int offset = frame * 2 * bytes;
+        pcm[offset + bytes - 1] = 0x40;
+        pcm[offset + 2 * bytes - 1] = 0x80;
+        expected[offset + bytes - 1] = 0x20;
+        expected[offset + 2 * bytes - 1] = 0xc0;
+    }
+    for (const double volume : {0.5, 0.0}) {
+        Check(output->write(pcm.data(), frames, error) == frames, "prebuffered PCM write failed");
+        gain->store(volume);
+        Check(output->start(error) == LazerAudioOk, "USB start failed");
+        const auto before = CapturedOutputBytes().size();
+        // The four transfers in flight are silent. The fifth must use the
+        // volume selected *after* queuing, even when it is zero.
+        SetFakeDataTransferCompletionBudget(5);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (output->queuedFrames(error) > 0 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        waitForTransfers();
+        const auto captured = CapturedOutputBytes();
+        Check(captured.size() == before + 5 * pcm.size(), "high-speed transfer coverage isn't 4 ms");
+        if (volume == 0) std::fill(expected.begin(), expected.end(), 0);
+        Check(std::equal(expected.begin(), expected.end(), captured.end() - expected.size()),
+            "queued PCM ignored live volume, mute, signed samples or subslot padding");
+        Check(facts.deadlinePaddingFrames->exchange(0) == 4 * frames,
+            "missing PCM should be counted when four empty transfers are submitted");
+        Check(output->stop(error) == LazerAudioOk, "USB pause failed");
+    }
+    SetFakeDataTransferCompletionBudget(-1);
+    output->close();
+}
 void ConvertedDsd() {
     for (const int multiplier : {64, 128, 256}) {
         ResetFakeLibusbState();
@@ -109,7 +178,8 @@ void ConvertedDsd() {
         std::string error;
         // Fake clock tops out at 192 kHz: higher DSD conversion requests
         // must reopen at a lower supported PCM rate, never use the byte clock.
-        Check(output->open(request, source, facts, error, nullptr) == 0, error.c_str());
+        const int opened = output->open(request, source, facts, error, nullptr);
+        Check(opened == LazerAudioOk, error.c_str());
         Check(facts.target.sampleRate == 176400 && facts.target.bitsPerSample == 24 &&
             !facts.doP && !facts.nativeDsd &&
             facts.formatSelection == LazerAudioFormatSelectionExclusiveCommonRateFallback,
@@ -190,6 +260,12 @@ int main() {
         SuccessfulOutput(48000, 16, 4);
         SuccessfulOutput(96000, 24, 4, 16);
         SuccessfulOutput(192000, 32, 4, 24);
+        LivePcmVolume(16, 2);
+        LivePcmVolume(16, 3);
+        LivePcmVolume(16, 4);
+        LivePcmVolume(24, 3);
+        LivePcmVolume(24, 4);
+        LivePcmVolume(32, 4);
         ConvertedDsd();
         Rejections();
         std::cout << "USB output: exact PCM bytes, clock verification, ownership, pause/flush, rejection and routing passed\n";

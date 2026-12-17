@@ -1542,6 +1542,8 @@
   "使用设备独占输出": "Use exclusive device output",
   "USB DAC 未连接；连接后可使用直通输出": "USB DAC disconnected; connect one to use direct output",
   "USB DAC 直通；首次使用需要授权": "USB DAC direct output; permission is required on first use",
+  "USB 独占播放时，可用手机音量键或应用滑块调节音量": "Use the phone’s volume buttons or the app slider during exclusive USB playback",
+  "调低音量会停止 Bit-perfect 播放。关闭此选项可在 USB 独占时调节音量": "Lowering the volume stops bit-perfect playback. Turn this off to adjust volume during exclusive USB playback.",
   "已保存的设备当前不可用": "The saved device is currently unavailable",
   "直通输出已启用，crossfeed 暂不可用": "Direct output is enabled; crossfeed is unavailable",
   "直通输出已启用，均衡器暂不可用": "Direct output is enabled; equalizer is unavailable",

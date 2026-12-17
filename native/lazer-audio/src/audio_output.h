@@ -4,6 +4,7 @@
 #ifndef LAZER_AUDIO_OUTPUT_H
 #define LAZER_AUDIO_OUTPUT_H
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -29,6 +30,9 @@ struct AudioOutputRequest {
     bool requireDoP = false;
     /* Require an exact ALSA Native DSD word format for raw DSD; no PCM/DoP fallback. */
     bool requireNativeDsd = false;
+    /* Optional final gain for outputs that buffer PCM before packetizing it.
+     * A transfer retiring after shutdown must never reference the engine. */
+    std::shared_ptr<const std::atomic<double>> pcmVolume;
 };
 
 /* FixedPeriod means each submission is exactly one negotiated period and readiness acknowledges
@@ -51,6 +55,10 @@ struct AudioOutputSession {
     bool exclusive = false;
     bool primeBeforeStart = false;
     bool queueDepthAvailable = true;
+    bool appliesPcmVolume = false;
+    /* A clocked transport pads at its own deadline and reports the missing
+     * frames here. The renderer must not enqueue silence ahead of that deadline. */
+    std::shared_ptr<std::atomic<uint64_t>> deadlinePaddingFrames;
     /* iOS USB route validated at the source clock with unity gain and no mixing.
      * This is an exact application transport contract, not hardware ownership or
      * a physical-DAC bit test. The backend must stop if those conditions change. */

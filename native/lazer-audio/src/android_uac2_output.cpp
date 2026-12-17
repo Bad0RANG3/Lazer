@@ -66,7 +66,8 @@ public:
         const auto minimum_bits = static_cast<std::uint8_t>(source.dsd ? 24 : std::max(16, source.bitsPerSample));
         int result;
         for (;;) {
-            usb_ = android_uac2::IsoTransportSession::Open(fd, &error);
+            usb_ = android_uac2::IsoTransportSession::Open(fd, &error,
+                request.bitPerfect ? nullptr : request.pcmVolume);
             if (!usb_) return LazerAudioErrorDevice;
             result = usb_->StartPcm(rate, static_cast<std::uint8_t>(source.channels),
                 minimum_bits, &config, &error);
@@ -104,7 +105,14 @@ public:
             ? LazerAudioFormatSelectionExclusiveSource
             : LazerAudioFormatSelectionExclusiveSameRateAlternate;
         facts.exclusive = true; // Both USB interfaces have actually been claimed.
-        facts.bufferFrames = static_cast<int>(usb_->buffer_size_frames());
+        // The backing allocation is at least 256 KiB (over 1 s at CD quality).
+        // The engine sizes its own decoder ring to at least three output buffers.
+        const int queueMillis = std::clamp(request.bufferMillis / 3, 40, 160);
+        bufferFrames_ = std::min(static_cast<int>(usb_->buffer_size_frames()),
+            target_.sampleRate * queueMillis / 1000);
+        facts.bufferFrames = bufferFrames_;
+        facts.appliesPcmVolume = !request.bitPerfect && request.pcmVolume != nullptr;
+        facts.deadlinePaddingFrames = usb_->padding_frames();
         facts.periodFrames = std::max(1, target_.sampleRate / 1000);
         facts.writeMode = OutputWriteMode::Variable;
         facts.primeBeforeStart = false;
@@ -161,7 +169,7 @@ public:
     int32_t writableFrames(std::string& error) override {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         const int queued = queuedFrames(error);
-        return queued < 0 ? -1 : std::max(0, static_cast<int>(usb_->buffer_size_frames()) - queued);
+        return queued < 0 ? -1 : std::max(0, bufferFrames_ - queued);
     }
     OutputDrainResult drain(std::string& error) override {
         const int queued = queuedFrames(error);
@@ -171,7 +179,10 @@ public:
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         if (!healthy(error)) return LazerAudioErrorDevice;
         if (frames < 0 || (frames > 0 && bytes == nullptr)) return LazerAudioErrorInvalidArgument;
-        const int accepted = usb_->Write(bytes, static_cast<std::size_t>(frames) * target_.frameBytes(), 0);
+        const int room = writableFrames(error);
+        if (room < 0) return LazerAudioErrorDevice;
+        const int accepted = usb_->Write(bytes,
+            static_cast<std::size_t>(std::min(frames, room)) * target_.frameBytes(), 0);
         if (accepted < 0) {
             error = usb_->LastError();
             if (error.empty()) error = "USB PCM write failed";
@@ -199,6 +210,7 @@ private:
     mutable std::recursive_mutex mutex_;
     android_uac2::IsoTransportSession::Pointer usb_;
     TargetFormat target_{};
+    int bufferFrames_ = 0;
     std::uint64_t submitted_ = 0;
 };
 

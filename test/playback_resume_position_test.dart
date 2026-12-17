@@ -118,6 +118,14 @@ class _DeviceEngine extends _Engine implements FailureReportingAudioEngine {
   }
 }
 
+class _UsbController extends HifiController {
+  _UsbController()
+    : super(const HifiSettings(), engine: null, persist: (_) async {});
+
+  @override
+  bool get nativeAvailable => true;
+}
+
 Future<void> _until(bool Function() condition) async {
   final DateTime deadline = DateTime.now().add(const Duration(seconds: 5));
   while (!condition()) {
@@ -296,6 +304,49 @@ void main() {
       expect(engine.openCalls, 0);
     },
   );
+
+  test(
+    'selecting a USB DAC reopens the current track at its playhead',
+    () async {
+      final engine = _Engine();
+      final hifi = _UsbController();
+      final state = AppState(
+        catalog: _Catalog(),
+        audioEngine: engine,
+        hifi: hifi,
+      );
+      addTearDown(hifi.dispose);
+      addTearDown(state.dispose);
+      state.playQueue([_track]);
+      await _until(() => state.audioReady);
+      engine.position = const Duration(seconds: 72);
+      await state.setHifiSettings(
+        const HifiSettings(outputToken: 'android-usb:model:1:2'),
+      );
+      expect(engine.openCalls, 2);
+      expect(engine.seekRequests, [const Duration(seconds: 72)]);
+      expect(state.playing, isTrue);
+      await state.setHifiSettings(
+        state.hifiSettings.copyWith(buffer: HifiBufferSize.large),
+      );
+      expect(engine.openCalls, 2);
+    },
+  );
+
+  test('a rejected volume reduction never reopens the loud output', () async {
+    final engine = _DeviceEngine();
+    final state = AppState(catalog: _Catalog(), audioEngine: engine);
+    addTearDown(engine.reports.close);
+    addTearDown(state.dispose);
+    state.playQueue([_track]);
+    await _until(() => state.audioReady);
+    engine.reports.add(
+      const AudioFailure('USB gain refused', AudioFailureKind.volume),
+    );
+    await _until(() => state.playbackError != null);
+    expect(engine.openCalls, 1);
+    expect(state.playing, isFalse);
+  });
 
   test('audio output recovery stops at the existing retry limit', () async {
     final catalog = _Catalog();

@@ -614,18 +614,37 @@ class AppState extends ChangeNotifier with BuildSafeNotifier {
   /// not stored as if it had taken effect.
   Future<void> setHifiSettings(HifiSettings next) async {
     next = hifi?.normalizeSettings(next) ?? next;
-    if (next == hifiSettings) {
-      if (hifi?.lastApplyError != null) await hifi?.apply();
-      return;
+    final previous = hifiSettings;
+    final retry = hifi?.lastApplyError != null;
+    if (next == previous && !retry) return;
+    final generation = _generation;
+    if (next != previous) {
+      hifiSettings = next;
+      notifyListeners();
     }
-    hifiSettings = next;
-    notifyListeners();
     // Keep the controller's copy in sync and push live DSP settings to the
     // native engine. Without this, the settings page only changed AppState and
     // SharedPreferences; EQ and crossfeed never reached the audio thread.
     final HifiController? controller = hifi;
     if (controller != null) {
       await controller.update(next);
+      // A running native stream keeps its route, even across gapless tracks.
+      // Apply an explicit USB switch by reopening at the current position.
+      final usbChanged =
+          (previous.isAndroidUsbOutput || next.isAndroidUsbOutput) &&
+          (previous.outputToken != next.outputToken ||
+              previous.bitPerfect != next.bitPerfect ||
+              retry);
+      if (usbChanged &&
+          controller.nativeAvailable &&
+          controller.lastApplyError == null &&
+          !_presentationDisposed &&
+          identical(next, hifiSettings) &&
+          generation == _generation &&
+          _realActive &&
+          current != null) {
+        await _startAudio(resumeAt: precisePosition);
+      }
       return;
     }
     final SharedPreferences prefs = await SharedPreferences.getInstance();
@@ -1196,12 +1215,13 @@ class AppState extends ChangeNotifier with BuildSafeNotifier {
 
   Future<void> setVolume(double value) async {
     if (!value.isFinite) return;
-    _volumeRevision++;
+    final revision = ++_volumeRevision;
     _volume = value.clamp(0, 1);
     if (_volume > 0) _unmutedVolume = _volume;
     notifyListeners();
     final AudioEngine? engine = audioEngine;
     await engine?.setVolume(_volume);
+    if (revision != _volumeRevision) return;
     final VolumeConstraintAudioEngine? limited =
         engine is VolumeConstraintAudioEngine
         ? engine as VolumeConstraintAudioEngine
@@ -1213,7 +1233,9 @@ class AppState extends ChangeNotifier with BuildSafeNotifier {
         // persisting a software volume the engine refused.
         _volume = applied;
         if (_volume > 0) _unmutedVolume = _volume;
-        volumeNotice = '独占或 DSD 输出时音量由 DAC 控制，软件音量保持 100%。';
+        volumeNotice = hifiSettings.isAndroidUsbOutput
+            ? _volumeFailureMessage
+            : '独占或 DSD 输出时音量由 DAC 控制，软件音量保持 100%。';
         notifyListeners();
         return;
       }
@@ -1227,6 +1249,10 @@ class AppState extends ChangeNotifier with BuildSafeNotifier {
 
   /// The last software-volume refusal, consumed by the volume control.
   String? volumeNotice;
+
+  String get _volumeFailureMessage => hifiSettings.bitPerfect
+      ? '调低音量会停止 Bit-perfect 播放。关闭此选项可在 USB 独占时调节音量'
+      : '音量调节失败，请重试。';
 
   String? takeVolumeNotice() {
     final String? notice = volumeNotice;
@@ -3358,6 +3384,7 @@ class AppState extends ChangeNotifier with BuildSafeNotifier {
         // A controller may already exist before preferences finish loading.
         // Restore its requested policy and DSP as well as the settings UI.
         await hifiController.update(hifiSettings, forceApply: true);
+        hifiSettings = hifiController.settings;
       }
       downloadQuality = AudioQualityInfo.parse(
         prefs.getString('lazer_download_quality'),
@@ -5801,7 +5828,7 @@ class AppState extends ChangeNotifier with BuildSafeNotifier {
     _clearOptimisticSeek();
     if (hifiSettings.preferNativeEngine &&
         hifiSettings.deviceRequiresExclusive &&
-        hifiSettings.bitPerfect &&
+        (hifiSettings.bitPerfect || hifiSettings.isAndroidUsbOutput) &&
         hifi?.nativeAvailable == false) {
       _failPlayback('原生音频引擎不可用');
       return;
@@ -5941,7 +5968,11 @@ class AppState extends ChangeNotifier with BuildSafeNotifier {
         'error': error.toString(),
       });
       if (error is AudioOutputRefused) {
-        _failPlayback('音频输出设置未能应用，请检查输出设备后重新打开歌曲。');
+        _failPlayback(
+          error.kind == AudioFailureKind.volume
+              ? _volumeFailureMessage
+              : '音频输出设置未能应用，请检查输出设备后重新打开歌曲。',
+        );
         return;
       }
       // A loopback address was minted by the plugin that answered the resolve, so
@@ -6771,7 +6802,12 @@ class AppState extends ChangeNotifier with BuildSafeNotifier {
         'error': error.toString(),
       });
       if (generation == _generation) {
-        _failPlayback('播放中断，请重试。', httpStatus: _httpStatusOf(error));
+        _failPlayback(
+          error is AudioOutputRefused && error.kind == AudioFailureKind.volume
+              ? _volumeFailureMessage
+              : '播放中断，请重试。',
+          httpStatus: _httpStatusOf(error),
+        );
       }
     }
   }
@@ -7166,6 +7202,7 @@ class AppState extends ChangeNotifier with BuildSafeNotifier {
     final httpStatus = PlaybackFailureEvent.statusIn(failure.message);
     final message = switch (failure.kind) {
       AudioFailureKind.device => '音频输出设置未能应用，请检查输出设备后重新打开歌曲。',
+      AudioFailureKind.volume => _volumeFailureMessage,
       AudioFailureKind.source || AudioFailureKind.decode => '音频加载失败，请重试。',
       AudioFailureKind.unknown => '播放中断，请重试。',
     };
@@ -7178,7 +7215,7 @@ class AppState extends ChangeNotifier with BuildSafeNotifier {
       if (pathChanged) notifyListeners();
       return;
     }
-    if (!_playing) {
+    if (!_playing || failure.kind == AudioFailureKind.volume) {
       _failPlayback(message); // Release the dead output; a pause stays quiet.
       return;
     }

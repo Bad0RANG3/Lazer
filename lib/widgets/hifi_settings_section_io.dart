@@ -263,6 +263,16 @@ class _HifiGroups {
                   ),
                 ),
               ),
+            if (native &&
+                hifi.usesAndroidUsbDevices &&
+                hifi.supportsExclusiveMode &&
+                !settings.bitPerfect)
+              _SettingRow(
+                label: '音量',
+                subtitle: 'USB 独占播放时，可用手机音量键或应用滑块调节音量',
+                expandControl: true,
+                trailing: VolumeControl(state: state),
+              ),
             // The chain is explicit now (ABI v27), so the order is a setting rather
             // than something the engine decides: it is part of the audio result, and
             // the summary states what will actually be applied.
@@ -534,6 +544,9 @@ class _HifiGroups {
   }
 
   String _bitPerfectSubtitle(HifiController hifi, HifiSettings settings) {
+    if (settings.bitPerfect && hifi.usesAndroidUsbDevices) {
+      return '调低音量会停止 Bit-perfect 播放。关闭此选项可在 USB 独占时调节音量';
+    }
     if (settings.bitPerfect) {
       return '保持源格式，旁路软件音量和 DSP';
     }
@@ -646,7 +659,7 @@ class _DevicePicker extends StatelessWidget {
   Widget build(BuildContext context) {
     final List<LazerOutputDevice> devices = hifi.devices;
     final String? selected = settings.hasOutputSelection
-        ? settings.outputToken
+        ? hifi.selectedDevice?.token ?? settings.outputToken
         : null;
     final bool selectionKnown =
         selected == null ||
@@ -693,7 +706,12 @@ class _DevicePicker extends StatelessWidget {
                     (LazerOutputDevice candidate) => candidate.token == token,
                   )
                   .firstOrNull;
-              onChanged(token, device?.displayName);
+              onChanged(
+                hifi.usesAndroidUsbDevices
+                    ? device?.identityKey ?? token
+                    : token,
+                device?.displayName,
+              );
             },
           ),
         ),

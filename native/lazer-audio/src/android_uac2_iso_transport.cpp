@@ -5,12 +5,17 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <utility>
+
+#if defined(__ANDROID__)
+#include <sys/resource.h>
+#endif
 
 #if defined(_WIN32)
 #include <io.h>
@@ -23,8 +28,9 @@ namespace lazer::android_uac2 {
 namespace {
 
 constexpr std::size_t kDataTransferCount = 4;
-constexpr std::uint8_t kHighSpeedPacketsPerTransfer = 8;
-constexpr std::uint8_t kFullSpeedPacketsPerTransfer = 4;
+// Aim for four 4 ms OUT transfers in flight at either USB speed. At high
+// speed bInterval=1, eight packets would leave only 1 ms per completion.
+constexpr std::uint8_t kPcmTransferMillis = 4;
 constexpr std::size_t kMinimumQueueBytes = 256u * 1024u;
 constexpr std::size_t kMaximumQueueBytes = 16u * 1024u * 1024u;
 constexpr std::uint8_t kMaxConsecutiveInvalidFeedback = 4;
@@ -113,7 +119,8 @@ IsoTransportSession::IsoTransportSession(
 
 IsoTransportSession::Pointer IsoTransportSession::Open(
     const int borrowed_usb_fd,
-    std::string* error) {
+    std::string* error,
+    std::shared_ptr<const std::atomic<double>> pcm_volume) {
     Pointer session;
     if (borrowed_usb_fd < 0) {
         if (error != nullptr) *error = "UsbDeviceConnection returned an invalid file descriptor";
@@ -147,6 +154,7 @@ IsoTransportSession::Pointer IsoTransportSession::Open(
 
     try {
         session.reset(new IsoTransportSession(borrowed_usb_fd, owned_usb_fd));
+        session->pcm_volume_ = std::move(pcm_volume);
     } catch (...) {
         CloseFd(owned_usb_fd);
         ReleaseSessionSlot();
@@ -281,9 +289,12 @@ int IsoTransportSession::Start(const NativeStreamConfig& config, std::string* er
 
     const auto max_packet_size = static_cast<std::size_t>(config.data_maximum_packet_size_bytes);
     maximum_data_packet_bytes_ = max_packet_size * config.data_transactions_per_interval;
-    data_packets_per_transfer_ = usb_speed_ == UsbSpeed::High
-        ? kHighSpeedPacketsPerTransfer
-        : kFullSpeedPacketsPerTransfer;
+    const unsigned slots_per_ms = usb_speed_ == UsbSpeed::High ? 8u : 1u;
+    // Keep the existing carrier packet cadence for DoP marker continuity.
+    data_packets_per_transfer_ = config.doP ? (usb_speed_ == UsbSpeed::High ? 8u : 4u)
+        : static_cast<std::uint8_t>(
+            std::max(1u, (slots_per_ms * kPcmTransferMillis) >> (config.data_interval - 1u)));
+    current_gain_ = pcm_volume_ ? pcm_volume_->load(std::memory_order_relaxed) : 1.0;
     const std::uint8_t synchronization = config.data_synchronization_type;
     if (!packetizer_.Configure(
             config.sample_rate_hz,
@@ -305,6 +316,8 @@ int IsoTransportSession::Start(const NativeStreamConfig& config, std::string* er
         kMinimumQueueBytes,
         kMaximumQueueBytes));
     pcm_queue_.assign(queue_capacity, 0);
+    padding_frames_ = std::make_shared<std::atomic<std::uint64_t>>(0);
+    received_audio_ = false;
     stream_config_ = config;
 
     if (config.feedback_endpoint_address != 0) {
@@ -697,6 +710,8 @@ bool IsoTransportSession::Flush(const std::uint32_t timeout_ms) {
         queue_read_offset_ = 0;
         queue_size_ = 0;
         played_frames_since_flush_ = 0;
+        padding_frames_->store(0, std::memory_order_relaxed);
+        received_audio_ = false;
         packetizer_.ResetPhase();
         playing_ = false;
         draining_ = false;
@@ -961,6 +976,10 @@ void IsoTransportSession::HandleTransferComplete(
 }
 
 void IsoTransportSession::EventLoop() noexcept {
+#if defined(__ANDROID__)
+    // Best effort on Android. Scheduling policy can deny an audio-priority nice value.
+    setpriority(PRIO_PROCESS, 0, -16);
+#endif
     auto error_backoff = kEventErrorInitialBackoff;
     while (true) {
         {
@@ -1031,7 +1050,17 @@ int IsoTransportSession::PrepareAndSubmitDataLocked(TransferSlot* slot) noexcept
             audio_frames = std::min(queued_before, packet_bytes) / frame_bytes_;
             slot->payload_frames += audio_frames;
             CopyFromQueueLocked(slot->buffer.data() + byte_offset, packet_bytes);
-            if (queued_before < packet_bytes) ++underrun_packets_;
+            if (pcm_volume_ && !stream_config_.doP && audio_frames != 0) {
+                ApplyPcmVolumeLocked(slot->buffer.data() + byte_offset, audio_frames);
+            }
+            if (audio_frames != 0) received_audio_ = true;
+            if (queued_before < packet_bytes) {
+                if (underrun_packets_ < std::numeric_limits<int>::max()) ++underrun_packets_;
+                // Startup silence precedes the first payload and is not starvation.
+                if (received_audio_) {
+                    padding_frames_->fetch_add(frames - audio_frames, std::memory_order_relaxed);
+                }
+            }
         }
         if (stream_config_.doP) {
             const int32_t prepared_frames = lazer::audio::prepareDopCarrierFrames(
@@ -1051,6 +1080,36 @@ int IsoTransportSession::PrepareAndSubmitDataLocked(TransferSlot* slot) noexcept
     const int result = SubmitSlotLocked(slot);
     if (result < 0) MarkFailedLocked(result, "Submitting PCM isochronous OUT transfer");
     return result;
+}
+
+void IsoTransportSession::ApplyPcmVolumeLocked(unsigned char* data, const std::size_t frames) noexcept {
+    const double target = pcm_volume_->load(std::memory_order_relaxed);
+    if (!(target > 0.0)) {
+        current_gain_ = 0.0;
+        std::memset(data, 0, frames * frame_bytes_);
+        return;
+    }
+    if (target == 1.0 && current_gain_ == 1.0) return;
+    // Only ramp upward. A mute or reduction must affect the next OUT packet,
+    // including PCM already queued before a change or while paused.
+    const double step = 1.0 / (stream_config_.sample_rate_hz * 0.005);
+    const unsigned valid_bytes = stream_config_.valid_bit_resolution / 8u;
+    const unsigned width = stream_config_.subslot_size_bytes;
+    const unsigned padding = width - valid_bytes;
+    const auto sign = std::uint32_t{1} << (stream_config_.valid_bit_resolution - 1u);
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        current_gain_ = std::min(target, current_gain_ + step);
+        for (unsigned channel = 0; channel < stream_config_.channel_count; ++channel, data += width) {
+            // UAC2 signed integer samples are left-justified in little-endian subslots.
+            const auto raw = ReadLittleEndian(data + padding, valid_bytes);
+            const auto sample = static_cast<std::int64_t>(raw ^ sign) - sign;
+            const auto scaled = static_cast<std::uint32_t>(std::llround(sample * current_gain_));
+            for (unsigned byte = 0; byte < padding; ++byte) data[byte] = 0;
+            for (unsigned byte = 0; byte < valid_bytes; ++byte) {
+                data[padding + byte] = static_cast<unsigned char>(scaled >> (8u * byte));
+            }
+        }
+    }
 }
 
 int IsoTransportSession::CancelAllLocked() noexcept {

@@ -689,7 +689,7 @@ int32_t Engine::open(
         return failOpen(LazerAudioErrorInvalidArgument);
     }
     if (((!autoMix && device_.bit_perfect != 0) || requireDoP || requireNativeDsd) &&
-        volume_.load(std::memory_order_acquire) < 0.999999) {
+        volume_->load(std::memory_order_acquire) < 0.999999) {
         setErrorLocked("set software volume to 100% and use the DAC volume for direct output",
             LazerAudioErrorUnsupported);
         return failOpen(LazerAudioErrorUnsupported);
@@ -710,6 +710,7 @@ int32_t Engine::open(
     request.bitPerfect = !autoMix && device_.bit_perfect != 0;
     request.requireDoP = requireDoP;
     request.requireNativeDsd = requireNativeDsd;
+    if (!request.bitPerfect && !requireDoP && !requireNativeDsd) request.pcmVolume = volume_;
     request.desired.sampleRate = currentSource().description().sampleRate;
     request.desired.channels = currentSource().description().channels;
     if (requireDoP) {
@@ -851,7 +852,7 @@ int32_t Engine::configurePipeline() {
             return result;
         }
         dsp_.configureFormat(outputSession_.engineFormat);
-        dsp_.setVolume(volume_.load(std::memory_order_acquire),
+        dsp_.setVolume(outputSession_.appliesPcmVolume ? 1.0 : volume_->load(std::memory_order_acquire),
             static_cast<int32_t>(volumeRampMillis_.load(std::memory_order_acquire)));
     }
 
@@ -1564,7 +1565,7 @@ int32_t Engine::setVolume(double volume) {
             LazerAudioErrorUnsupported);
         return LazerAudioErrorUnsupported;
     }
-    volume_.store(clamped, std::memory_order_release);
+    volume_->store(clamped, std::memory_order_release);
     volumeDirty_.store(true, std::memory_order_release);
     return LazerAudioOk;
 }
@@ -2207,8 +2208,8 @@ int32_t Engine::accept(const uint8_t *bytes, int32_t frameCount) {
         }
         return static_cast<int32_t>(packed.consumedInputFrames);
     }
-    if (volumeDirty_.exchange(false, std::memory_order_acq_rel)) {
-        dsp_.setVolume(volume_.load(std::memory_order_acquire),
+    if (volumeDirty_.exchange(false, std::memory_order_acq_rel) && !outputSession_.appliesPcmVolume) {
+        dsp_.setVolume(volume_->load(std::memory_order_acquire),
             static_cast<int32_t>(volumeRampMillis_.load(std::memory_order_acquire)));
     }
     int32_t frames = std::min(frameCount, ring_.writableFrames());
@@ -3165,6 +3166,19 @@ void Engine::renderLoop() {
         if (ring_.flushSequence() != flush) {
             ring_.acknowledgeFlushForConsumer();
             continue;
+        }
+        const auto &deadlinePadding = outputSession_.deadlinePaddingFrames;
+        if (deadlinePadding) {
+            const uint64_t missing = deadlinePadding->exchange(0, std::memory_order_relaxed);
+            if (missing && !waitedForQueuedBoundary && !seekFlushRequested_.load(std::memory_order_acquire) &&
+                !pumpFinished_.load(std::memory_order_acquire) && !sourceEndedNow()) {
+                underrunActive_.store(1, std::memory_order_release);
+                underrunFrames_.fetch_add(missing, std::memory_order_acq_rel);
+            }
+            if (frames == 0) {
+                sleepIdle();
+                continue;
+            }
         }
         if (frames == 0 && !pumpFinished_.load(std::memory_order_acquire) &&
             !waitedForQueuedBoundary && sourceEndedNow()) {

@@ -17,6 +17,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener;
 
 import '../state/hifi_settings.dart';
 import 'android_usb_audio.dart';
@@ -77,7 +78,9 @@ class HifiController extends ChangeNotifier with BuildSafeNotifier {
   /// device list still works while the native engine is not driving playback.
   final LazerAudioApi? catalogApi;
   final AndroidUsbAudio? _androidUsb;
-  StreamSubscription<String>? _usbDetachSubscription;
+  StreamSubscription<void>? _usbDeviceSubscription;
+  AppLifecycleListener? _usbLifecycle;
+  Completer<void>? _usbScan;
   bool _disposed = false;
   int _catalogGeneration = 0;
 
@@ -132,8 +135,22 @@ class HifiController extends ChangeNotifier with BuildSafeNotifier {
   bool get supportsNativeDsd => !usesIosSystemRoute && Platform.isLinux;
 
   /// Shared with AppState so controls and the applied DSP see the same policy.
-  HifiSettings normalizeSettings(HifiSettings settings) =>
-      usesIosSystemRoute ? settings.forIosOutput() : settings;
+  HifiSettings normalizeSettings(HifiSettings settings) {
+    if (usesIosSystemRoute) return settings.forIosOutput();
+    if (usesAndroidUsbDevices && settings.isAndroidUsbOutput) {
+      // Upgrade a legacy bus path only while its previously selected device is
+      // present. Never guess from a product name or the first available DAC.
+      for (final device in _devices) {
+        if (device.token == settings.outputToken &&
+            device.identityKey != device.token &&
+            (settings.outputName == null ||
+                settings.outputName == device.displayName)) {
+          return settings.copyWith(outputToken: device.identityKey);
+        }
+      }
+    }
+    return settings;
+  }
 
   /// Whether the vendored engine can enforce the selected DSD rate policy.
   bool get supportsDsdRatePolicy => _settings.dsdRatePolicy.isSupported;
@@ -147,7 +164,10 @@ class HifiController extends ChangeNotifier with BuildSafeNotifier {
     if (!_settings.hasOutputSelection) return null;
     final String token = _settings.outputToken!;
     for (final LazerOutputDevice device in _devices) {
-      if (device.token == token) return device;
+      if (device.token == token ||
+          (usesAndroidUsbDevices && device.identityKey == token)) {
+        return device;
+      }
     }
     return null;
   }
@@ -215,9 +235,13 @@ class HifiController extends ChangeNotifier with BuildSafeNotifier {
   /// Starts following the engine's negotiated format.
   void attach() {
     if (_disposed) return;
-    _usbDetachSubscription ??= _androidUsb?.detachedDevices.listen((_) {
+    if (_androidUsb != null && _usbDeviceSubscription == null) {
+      _usbDeviceSubscription = _androidUsb.deviceChanges.listen((_) {
+        unawaited(refreshDevices());
+      });
+      _usbLifecycle = AppLifecycleListener(onResume: refreshDevices);
       unawaited(refreshDevices());
-    });
+    }
     final NativeAudioEngine? native = engine;
     if (native == null) return;
     _streamInfo = native.streamInfo;
@@ -248,8 +272,11 @@ class HifiController extends ChangeNotifier with BuildSafeNotifier {
   void dispose() {
     _disposed = true;
     _catalogGeneration++;
-    unawaited(_usbDetachSubscription?.cancel());
-    _usbDetachSubscription = null;
+    _usbScan?.complete();
+    _usbScan = null;
+    unawaited(_usbDeviceSubscription?.cancel());
+    _usbDeviceSubscription = null;
+    _usbLifecycle?.dispose();
     unawaited(_streamSubscription?.cancel());
     _streamSubscription = null;
     _persistTimer?.cancel();
@@ -265,6 +292,16 @@ class HifiController extends ChangeNotifier with BuildSafeNotifier {
   /// [forceApply] restores the complete request at startup, even if this
   /// controller was constructed with the same saved settings before attaching.
   Future<void> update(HifiSettings next, {bool forceApply = false}) async {
+    // The initial catalog request can finish after preference restoration.
+    // Wait only for a legacy USB selection that still needs its model ID.
+    final scan = _usbScan;
+    if (forceApply &&
+        scan != null &&
+        next.outputToken?.startsWith('android-usb:/') == true) {
+      final saved = _settings;
+      await scan.future;
+      if (_disposed || !identical(saved, _settings)) return;
+    }
     next = normalizeSettings(next);
     if (_disposed) return;
     if (next == _settings) {
@@ -286,11 +323,7 @@ class HifiController extends ChangeNotifier with BuildSafeNotifier {
     bool deferredDsp = false;
     try {
       if (outputChanged) {
-        final NativeAudioEngine? native = engine;
-        if (native != null) {
-          await native.setDeviceSettings(_toDeviceSettings());
-          if (endpointChanged) await refreshEndpointVolume();
-        }
+        await _applyOutputSettings(refreshVolume: endpointChanged);
       }
       if (dspChanged) {
         applyingDsp = true;
@@ -337,6 +370,14 @@ class HifiController extends ChangeNotifier with BuildSafeNotifier {
   Future<void> _applyOutputSettings({required bool refreshVolume}) async {
     final NativeAudioEngine? native = engine;
     if (native == null) return;
+    if (supportsAndroidUsb &&
+        _settings.isAndroidUsbOutput &&
+        selectedDevice == null) {
+      // A saved DAC may be plugged in later. Keep the route and restore DSP
+      // now. Playback resolves the current path and requests permission.
+      native.deferDeviceSettings(_toDeviceSettings());
+      return;
+    }
     await native.setDeviceSettings(_toDeviceSettings());
     if (refreshVolume) await refreshEndpointVolume();
   }
@@ -488,16 +529,27 @@ class HifiController extends ChangeNotifier with BuildSafeNotifier {
     final usb = _androidUsb;
     if (usb != null) {
       final generation = ++_catalogGeneration;
+      _usbScan ??= Completer<void>();
       _busy = true;
       notifyListeners();
       try {
         final candidates = await usb.listDevices();
         if (_disposed || generation != _catalogGeneration) return;
+        final modelCounts = <String, int>{};
+        for (final device in candidates) {
+          modelCounts.update(
+            device.modelId,
+            (count) => count + 1,
+            ifAbsent: () => 1,
+          );
+        }
         _devices = [
           for (final device in candidates)
             LazerOutputDevice(
               token: device.id,
-              identityKey: device.id,
+              identityKey: modelCounts[device.modelId] == 1
+                  ? device.modelId
+                  : device.id,
               identityIsEphemeral: true,
               displayName: device.name,
             ),
@@ -511,6 +563,8 @@ class HifiController extends ChangeNotifier with BuildSafeNotifier {
       } finally {
         if (!_disposed && generation == _catalogGeneration) {
           _busy = false;
+          _usbScan?.complete();
+          _usbScan = null;
           logAudioPathEvent('device_catalog', <String, Object?>{
             'kind': 'android-usb-uac2',
             'count': _devices.length,

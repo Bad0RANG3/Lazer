@@ -206,11 +206,14 @@ abstract interface class AutoMixConfigurableAudioEngine {
 /// Only [device] is actionable by reopening: the output session is gone (the
 /// platform reclaimed the endpoint, another application took it over, or the
 /// audio route changed), and the same track plays again on a fresh open at the
-/// position it reached. Every other kind describes the source itself, which
-/// would decode identically a second time.
+/// position it reached. A refused volume change must stop playback without
+/// automatically reopening the same output at the previous level.
 enum AudioFailureKind {
   /// The output device was lost; reopening it is the recovery.
   device,
+
+  /// The active output refused to attenuate the signal.
+  volume,
 
   /// The source could not be read or demuxed.
   source,
@@ -241,7 +244,9 @@ class AudioFailure {
 /// Retrying a CDN URL cannot change this condition. Keep the native diagnostic
 /// in [message] for logs; the UI supplies a translated recovery instruction.
 class AudioOutputRefused extends StateError {
-  AudioOutputRefused(super.message);
+  AudioOutputRefused(super.message, {this.kind = AudioFailureKind.device});
+
+  final AudioFailureKind kind;
 }
 
 /// Optional engine capability: failures that happen *after* a source was loaded.

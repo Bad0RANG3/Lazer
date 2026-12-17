@@ -51,7 +51,8 @@ public:
     };
     using Pointer = std::unique_ptr<IsoTransportSession, Deleter>;
 
-    static Pointer Open(int borrowed_usb_fd, std::string* error);
+    static Pointer Open(int borrowed_usb_fd, std::string* error,
+        std::shared_ptr<const std::atomic<double>> pcm_volume = {});
     static std::size_t QuarantinedSessionCount() noexcept;
     static std::size_t MaximumSessionCount() noexcept;
 
@@ -73,6 +74,9 @@ public:
     bool Close(std::uint32_t timeout_ms = 500) noexcept;
 
     int underrun_packets() const noexcept;
+    std::shared_ptr<std::atomic<std::uint64_t>> padding_frames() const noexcept {
+        return padding_frames_;
+    }
     int error_code() const noexcept;
     std::uint64_t played_frames_since_flush() const noexcept;
     std::uint64_t buffer_size_frames() const noexcept;
@@ -110,6 +114,7 @@ private:
     std::size_t FreeBytesLocked() const noexcept;
     void CopyToQueueLocked(const std::uint8_t* bytes, std::size_t length) noexcept;
     void CopyFromQueueLocked(unsigned char* destination, std::size_t length) noexcept;
+    void ApplyPcmVolumeLocked(unsigned char* data, std::size_t frames) noexcept;
 
     [[maybe_unused]] const int borrowed_usb_fd_; // Retained as the borrowed descriptor's provenance.
     const int owned_usb_fd_;
@@ -124,6 +129,10 @@ private:
     std::size_t queue_size_ = 0;
     std::vector<std::unique_ptr<TransferSlot>> data_transfers_;
     std::unique_ptr<TransferSlot> feedback_transfer_;
+    std::shared_ptr<const std::atomic<double>> pcm_volume_;
+    std::shared_ptr<std::atomic<std::uint64_t>> padding_frames_;
+    bool received_audio_ = false;
+    double current_gain_ = 0;
     PcmPacketizer packetizer_;
     NativeStreamConfig stream_config_{};
     UsbSpeed usb_speed_ = UsbSpeed::Full;

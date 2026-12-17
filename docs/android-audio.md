@@ -29,8 +29,8 @@ only after the next PCM write.
 The actual call chain is:
 
 ```text
-HiFi device choice (android-usb:<deviceName>)
-  -> AndroidUsbAudio.resolveDeviceId / AndroidUsbAudioPlugin
+HiFi device choice (android-usb:model:<vendorId>:<productId> or android-usb:<deviceName>)
+  -> AndroidUsbAudio.openDevice / AndroidUsbAudioPlugin
   -> UsbManager permission + UsbDeviceConnection
   -> transient android-usb-fd:<fd> in native device settings
   -> routed AudioOutput -> android_uac2_output.cpp
@@ -38,12 +38,27 @@ HiFi device choice (android-usb:<deviceName>)
   -> IsoTransportSession -> libusb usbfs isochronous OUT + feedback IN -> DAC
 ```
 
-The persistent preference names the Android USB device path, not a reusable FD.
-A reconnect can change that path and require selecting the DAC again. The native
-transport duplicates the FD, and closes its duplicate only after callbacks have
+The catalog refreshes at startup, on USB device changes and on foreground resume.
+The app resolves a saved vendor/product pair to the current Android USB path
+each time it opens the device. If several devices share that pair, select a
+specific path. A saved legacy path can migrate to a unique model while the
+path and saved name still match. A changed legacy path requires reselecting
+the DAC once. The native transport duplicates the FD and closes its duplicate only after callbacks have
 quiesced. The plugin retains the Android connection until device release, engine
 shutdown or detach. A timed-out native shutdown quarantines transfer state to
 avoid callbacks using freed memory.
+
+For ordinary exclusive PCM, the app multiplies its volume by the Android media
+gain. It reads the gain before opening and resuming, then checks for changes
+every 100 ms during playback. The USB transport applies that gain when filling
+OUT packets, including audio already queued in software. Mute sends zero
+samples. Strict bit-perfect playback requires unity gain and stops on a
+refused volume reduction. Turn off Bit-perfect to use volume controls while
+keeping the DAC exclusive.
+
+The PCM transport targets four 4 ms transfers in flight and bounds the output
+queue to 40–160 ms according to the configured buffer size. It pads missing
+frames at the packet deadline and reports that padding to the engine.
 
 Supported devices must expose USB Audio Class 2, Type-I signed integer PCM,
 mono or stereo, a directly referenced Clock Source, and full/high-speed USB 2.0.

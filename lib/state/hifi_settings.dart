@@ -597,8 +597,9 @@ class HifiSettings {
       outputToken != null && outputToken!.trim().isNotEmpty;
 
   bool get isAsioOutput => outputToken?.startsWith('asio:') ?? false;
-  bool get deviceRequiresExclusive =>
-      isAsioOutput || (outputToken?.startsWith('android-usb:') ?? false);
+  bool get isAndroidUsbOutput =>
+      outputToken?.startsWith('android-usb:') ?? false;
+  bool get deviceRequiresExclusive => isAsioOutput || isAndroidUsbOutput;
 
   final bool exclusiveMode;
   final bool bitPerfect;

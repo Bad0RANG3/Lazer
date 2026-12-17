@@ -235,7 +235,7 @@ private:
     std::chrono::steady_clock::time_point producerPausedSince_{};
     DspChain dsp_;
 
-    std::atomic<double> volume_{1.0};
+    const std::shared_ptr<std::atomic<double>> volume_ = std::make_shared<std::atomic<double>>(1.0);
     std::atomic<bool> volumeDirty_{false};
     std::atomic<int64_t> volumeRampMillis_{200};
     std::atomic<int32_t> autoMixMillis_{0};
