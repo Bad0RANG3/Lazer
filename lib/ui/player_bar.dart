@@ -74,7 +74,8 @@ class _AppPlayerBarState extends State<AppPlayerBar>
     with BuildSafeState<AppPlayerBar> {
   late _PlayerBarSignature _signature;
   Widget? _bar;
-  (bool, double)? _layout;
+  bool? _compactLayout;
+  final ValueNotifier<double> _barWidth = ValueNotifier<double>(0);
   AppState get state => widget.state;
 
   _PlayerBarSignature get _currentSignature => (
@@ -139,6 +140,7 @@ class _AppPlayerBarState extends State<AppPlayerBar>
   @override
   void dispose() {
     state.removeListener(_onStateChanged);
+    _barWidth.dispose();
     super.dispose();
   }
 
@@ -152,16 +154,14 @@ class _AppPlayerBarState extends State<AppPlayerBar>
             constraints.maxWidth,
             layoutStyle: state.layoutStyle,
           );
-      final layout = (compact, constraints.maxWidth);
-      if (_layout != layout) {
-        _layout = layout;
+      if (_compactLayout != compact) {
+        _compactLayout = compact;
         _bar = null;
       }
-      return _bar ??= _buildBar(
-        context,
-        compact: compact,
-        width: constraints.maxWidth,
-      );
+      if (_barWidth.value != constraints.maxWidth) {
+        _barWidth.value = constraints.maxWidth;
+      }
+      return _bar ??= _buildBar(context, compact: compact, width: _barWidth);
     },
   );
 
@@ -227,7 +227,7 @@ class _AppPlayerBarState extends State<AppPlayerBar>
   Widget _buildBar(
     BuildContext context, {
     required bool compact,
-    required double width,
+    required ValueNotifier<double> width,
   }) {
     final Track? track = state.current;
     if (compact) {
@@ -314,16 +314,22 @@ class _AppPlayerBarState extends State<AppPlayerBar>
             padding: const EdgeInsets.symmetric(horizontal: 20),
             child: Row(
               children: [
-                SizedBox(
-                  // Preserve room for transport and time labels as a desktop
-                  // window approaches the shared phone breakpoint.
-                  width: math.min(264, width * .25),
-                  child: _NowPlayingTile(
-                    track: track,
-                    onTap: track == null ? null : widget.onOpen,
-                    artworkSize: 56,
-                    showTranslation: false,
-                  ),
+                ValueListenableBuilder<double>(
+                  valueListenable: width,
+                  builder: (BuildContext context, double width, _) =>
+                      // Preserve room for transport and time labels as a desktop
+                      // window approaches the shared phone breakpoint. Only this
+                      // tile depends on the exact width; keep the rest of the bar
+                      // cached while a window is being resized.
+                      SizedBox(
+                        width: math.min(264, width * .25),
+                        child: _NowPlayingTile(
+                          track: track,
+                          onTap: track == null ? null : widget.onOpen,
+                          artworkSize: 56,
+                          showTranslation: false,
+                        ),
+                      ),
                 ),
                 Expanded(
                   child: Padding(

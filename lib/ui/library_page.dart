@@ -392,12 +392,21 @@ class AppLibraryPage extends StatelessWidget {
         ],
       );
     }
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        Expanded(flex: 3, child: local),
-        const SizedBox(width: 18),
-        Expanded(flex: 2, child: shortcutsCard),
+    // A Row sizes each column to its own content, so a subtitle that wraps in
+    // the narrower shortcut column pushes the right card below the left one.
+    // A single-row Table gives both columns the tallest cell's height and
+    // keeps their bottom edges on the same line.
+    return Table(
+      columnWidths: const <int, TableColumnWidth>{
+        0: FlexColumnWidth(3),
+        1: FixedColumnWidth(18),
+        2: FlexColumnWidth(2),
+      },
+      defaultVerticalAlignment: TableCellVerticalAlignment.intrinsicHeight,
+      children: <TableRow>[
+        TableRow(
+          children: <Widget>[local, const SizedBox(width: 18), shortcutsCard],
+        ),
       ],
     );
   }

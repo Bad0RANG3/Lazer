@@ -1205,14 +1205,26 @@ class _AppShellState extends State<AppShell>
 
   // -- build ----------------------------------------------------------------
 
+  ThemeData? _shellTheme;
+  Object? _shellThemeKey;
+  Size? _lastShellSize;
+  bool _shellResized = false;
+
   @override
-  Widget build(BuildContext context) => MediaShortcutListener(
-    state: state,
-    onOpenNowPlaying: _openNowPlayingFromShortcut,
-    child: _buildShell(context),
-  );
+  Widget build(BuildContext context) {
+    final Size size = MediaQuery.sizeOf(context);
+    _shellResized = _lastShellSize != null && _lastShellSize != size;
+    _lastShellSize = size;
+    return MediaShortcutListener(
+      state: state,
+      onOpenNowPlaying: _openNowPlayingFromShortcut,
+      child: _buildShell(context),
+    );
+  }
 
   Widget _buildShell(BuildContext context) {
+    final bool fromResize = _shellResized;
+    _shellResized = false;
     final bool sharedBackground = BrowseBackgroundScope.contains(context);
     final Brightness brightness = Theme.of(context).brightness;
     final Color? accent = state.accentSeed;
@@ -1220,30 +1232,48 @@ class _AppShellState extends State<AppShell>
         state.pluginTheme ??
         Theme.of(context).extension<LazerThemeTokens>() ??
         LazerThemeTokens.apple;
+    final bool compact =
+        !_isLargeScreen(context) &&
+        useCompactLayout(
+          state.uiMode,
+          MediaQuery.sizeOf(context).width,
+          layoutStyle: state.layoutStyle,
+        );
+    final double cornerScale = AppleShape.resolve(
+      followTheme: state.cornerFollowsTheme,
+      customPx: state.cornerPx,
+      theme: ui,
+    );
+    // Theme is an implicit animation: a fresh ThemeData on every build turns
+    // every pointer movement during a window resize into another 200 ms theme
+    // cross-fade. Reuse the instance while all of its inputs are unchanged.
+    final Object shellThemeKey = (
+      brightness,
+      compact,
+      accent,
+      state.fontPreferences,
+      ui.id,
+      ui.version,
+      cornerScale,
+      sharedBackground,
+    );
+    if (_shellThemeKey != shellThemeKey) {
+      _shellThemeKey = shellThemeKey;
+      _shellTheme = buildAppleTheme(
+        brightness: brightness,
+        compact: compact,
+        seedAccent: accent,
+        fonts: state.fontPreferences,
+        ui: ui,
+        cornerScale: cornerScale,
+      ).copyWith(
+        scaffoldBackgroundColor: sharedBackground
+            ? Colors.transparent
+            : null,
+      );
+    }
     return Theme(
-      data:
-          buildAppleTheme(
-            brightness: brightness,
-            compact:
-                !_isLargeScreen(context) &&
-                useCompactLayout(
-                  state.uiMode,
-                  MediaQuery.sizeOf(context).width,
-                  layoutStyle: state.layoutStyle,
-                ),
-            seedAccent: accent,
-            fonts: state.fontPreferences,
-            ui: ui,
-            cornerScale: AppleShape.resolve(
-              followTheme: state.cornerFollowsTheme,
-              customPx: state.cornerPx,
-              theme: ui,
-            ),
-          ).copyWith(
-            scaffoldBackgroundColor: sharedBackground
-                ? Colors.transparent
-                : null,
-          ),
+      data: _shellTheme!,
       child: AnimatedBuilder(
         animation: _repaint,
         builder: (BuildContext context, _) {
@@ -1302,15 +1332,24 @@ class _AppShellState extends State<AppShell>
               _coveredShellBackdrop == backdrop &&
               _coveredShellLargeScreen == largeScreen;
           final Widget? cachedShell = _coveredShell;
+          // A window drag delivers a new size every frame. While the cached
+          // tree still matches the current shell shape, keep it mounted and
+          // let its own responsive children handle the new constraints.
+          final bool resizeReuse =
+              fromResize &&
+              cachedShell != null &&
+              shellShapeMatches &&
+              !_coveredShellStale;
           // Reuse the cached tree while the player covers it. Opening the
           // player is the expensive frame: rebuilding a page the player is
           // about to hide would double the work of the transition's first
           // frame, and the warm copy from the previous frame is the same tree.
           final bool reuseShell =
-              _nowPlayingOpen &&
-              cachedShell != null &&
-              shellShapeMatches &&
-              !_coveredShellStale;
+              resizeReuse ||
+              (_nowPlayingOpen &&
+                  cachedShell != null &&
+                  shellShapeMatches &&
+                  !_coveredShellStale);
           final Widget shell = reuseShell
               ? cachedShell
               : Scaffold(
