@@ -8,6 +8,7 @@ import '../state/app_state.dart';
 import '../state/hifi_settings.dart';
 import '../theme/apple_design.dart';
 import 'apple_ui.dart';
+import 'settings_row.dart';
 
 /// The Web build's HiFi section: the browser DSP has no output device
 /// catalog, but its equalizer, limiter and crossfeed are live settings.
@@ -73,18 +74,18 @@ class _HifiSettingsSectionState extends State<HifiSettingsSection> {
         : null;
     final bool ready = metrics?['webDspReady'] == true;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        _WebHifiSectionHeader(
-          expanded: _expanded,
-          ready: ready,
-          onTap: () => setState(() => _expanded = !_expanded),
-        ),
-        if (_expanded)
-          AppleGroupedCard(
-            margin: EdgeInsets.zero,
-            child: Padding(
+    return AppleGroupedCard(
+      margin: EdgeInsets.zero,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          _WebHifiSectionHeader(
+            expanded: _expanded,
+            ready: ready,
+            onTap: () => setState(() => _expanded = !_expanded),
+          ),
+          if (_expanded)
+            Padding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -245,8 +246,8 @@ class _HifiSettingsSectionState extends State<HifiSettingsSection> {
                 ],
               ),
             ),
-          ),
-      ],
+        ],
+      ),
     );
   }
 }
@@ -265,40 +266,32 @@ class _WebHifiSectionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final AppleSemanticColors apple = AppleSemanticColors.of(context);
-    return InkWell(
+    return AppleListTile(
       key: const ValueKey<String>('web-hifi-expand-toggle'),
       onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 22, 12, 7),
-        child: Row(
-          children: <Widget>[
-            Expanded(
-              child: Text(
-                context.tr('高保真播放'),
-                style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                  color: apple.secondaryLabel,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-            Text(
-              ready
-                  ? context.tr('Web Audio DSP 已就绪')
-                  : context.tr('Web Audio DSP 未就绪'),
-              style: Theme.of(
-                context,
-              ).textTheme.labelSmall?.copyWith(color: apple.secondaryLabel),
-            ),
-            const SizedBox(width: 4),
-            Icon(
-              expanded
-                  ? Icons.keyboard_arrow_up_rounded
-                  : Icons.keyboard_arrow_down_rounded,
-              size: 20,
-              color: apple.secondaryLabel,
-            ),
-          ],
-        ),
+      padding: SettingsSpacing.rowPadding,
+      minHeight: SettingsSpacing.rowMinHeight,
+      title: context.tr('高保真播放'),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Text(
+            ready
+                ? context.tr('Web Audio DSP 已就绪')
+                : context.tr('Web Audio DSP 未就绪'),
+            style: Theme.of(
+              context,
+            ).textTheme.labelSmall?.copyWith(color: apple.secondaryLabel),
+          ),
+          const SizedBox(width: 4),
+          Icon(
+            expanded
+                ? Icons.keyboard_arrow_up_rounded
+                : Icons.keyboard_arrow_down_rounded,
+            size: 20,
+            color: apple.secondaryLabel,
+          ),
+        ],
       ),
     );
   }
