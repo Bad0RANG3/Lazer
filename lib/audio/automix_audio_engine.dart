@@ -165,6 +165,8 @@ class AutoMixAudioEngine
   int _queueBaseIndex = 0;
   List<String> _queueUrls = <String>[];
   String? _activeUrl;
+  String? _seekLimitUrl;
+  bool _seekLimitValue = false;
   double _volume = 1;
   final AudioOperationQueue _operationQueue = AudioOperationQueue();
   Future<void> get _operations => _operationQueue.idle;
@@ -453,9 +455,14 @@ class AutoMixAudioEngine
   Duration? get startupBufferedPosition => _presentedPlayer.bufferedPosition;
   @override
   bool get seekIsLimitedByBuffer {
-    final String scheme =
-        Uri.tryParse(_activeUrl ?? '')?.scheme.toLowerCase() ?? '';
-    return scheme == 'http' || scheme == 'https';
+    // Same hot path as JustAudioEngine: cache the scheme for the active URL.
+    final String url = _activeUrl ?? '';
+    if (url != _seekLimitUrl) {
+      _seekLimitUrl = url;
+      final String scheme = Uri.tryParse(url)?.scheme.toLowerCase() ?? '';
+      _seekLimitValue = scheme == 'http' || scheme == 'https';
+    }
+    return _seekLimitValue;
   }
 
   /// The URL the second decoder is preparing, or null when there is none.

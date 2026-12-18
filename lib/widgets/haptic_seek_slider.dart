@@ -96,16 +96,21 @@ class _HapticSeekSliderState extends State<HapticSeekSlider>
       _dragSource = null;
       _preview = null;
     }
+    final double limit = widget.state.seekLimitFraction;
+    final bool seekable =
+        widget.state.current != null &&
+        widget.state.current!.duration > Duration.zero &&
+        limit > 0;
     final Widget slider = AccessibleSlider(
       key: ValueKey(_source),
-      maxInteractiveValue: widget.state.seekLimitFraction,
+      maxInteractiveValue: limit,
       semanticLabel: '播放进度',
       value: _dragging && _dragSource == _source
           ? (_preview ?? widget.state.progress)
           : widget.state.progress,
-      secondaryTrackValue: widget.state.seekLimitFraction,
+      secondaryTrackValue: limit,
       detentFeedback: true,
-      onChanged: _seekable ? _change : null,
+      onChanged: seekable ? _change : null,
       onChangeStart: _start,
       onChangeEnd: _end,
       onChangeCancel: _cancel,
@@ -116,7 +121,7 @@ class _HapticSeekSliderState extends State<HapticSeekSlider>
     // where TvScope has not been installed (or a desktop window with a
     // keyboard) cannot fall back to the bare slider. Left/right still nudge.
     return FocusableActionDetector(
-      enabled: _seekable,
+      enabled: seekable,
       shortcuts: const <ShortcutActivator, Intent>{
         SingleActivator(LogicalKeyboardKey.arrowLeft): _SeekStepIntent(-_step),
         SingleActivator(LogicalKeyboardKey.arrowRight): _SeekStepIntent(_step),

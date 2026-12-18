@@ -334,6 +334,19 @@ void main() {
     },
   );
 
+  test('seek boundary tracks the current URL after a source change', () async {
+    final player = _Player();
+    final engine = JustAudioEngine(player: player);
+    addTearDown(engine.dispose);
+    await engine.setUrl('https://audio.test/a.flac');
+    expect(engine.seekIsLimitedByBuffer, isTrue);
+    expect(engine.seekIsLimitedByBuffer, isTrue);
+    await engine.setUrl('ftp://audio.test/a.flac');
+    expect(engine.seekIsLimitedByBuffer, isFalse);
+    await engine.setQueue(['https://audio.test/b.flac']);
+    expect(engine.seekIsLimitedByBuffer, isTrue);
+  });
+
   testWidgets(
     'AutoMix merges a thousand source changes behind an active decoder',
     (tester) async {

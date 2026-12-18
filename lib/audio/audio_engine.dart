@@ -452,6 +452,8 @@ class JustAudioEngine
   ConcatenatingAudioSource? _queue;
   List<String> _queueUrls = <String>[];
   String? _currentUrl;
+  String? _seekLimitUrl;
+  bool _seekLimitValue = false;
   int _queueId = 0;
   int _queueBaseIndex = 0;
   bool _queuePruning = false;
@@ -539,10 +541,16 @@ class JustAudioEngine
 
   @override
   bool get seekIsLimitedByBuffer {
-    final String? scheme = Uri.tryParse(
-      _currentUrl ?? '',
-    )?.scheme.toLowerCase();
-    return scheme == 'http' || scheme == 'https';
+    // The seek rail reads this on every position tick; Uri.tryParse allocated
+    // a fresh set of substrings each time. The URL only changes on load, so
+    // remember the answer for the URL it was computed from.
+    final String url = _currentUrl ?? '';
+    if (url != _seekLimitUrl) {
+      _seekLimitUrl = url;
+      final String? scheme = Uri.tryParse(url)?.scheme.toLowerCase();
+      _seekLimitValue = scheme == 'http' || scheme == 'https';
+    }
+    return _seekLimitValue;
   }
 
   /// `just_audio` keeps its download inside the platform, so there is no byte
