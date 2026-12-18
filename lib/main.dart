@@ -23,6 +23,7 @@ import 'audio/audio_engine.dart';
 import 'audio/engine_factory.dart';
 import 'audio/native/engine_selection.dart';
 import 'audio/hifi_controller.dart';
+import 'audio/web_hifi_dsp_bootstrap.dart';
 import 'audio/system_media_handler.dart';
 import 'audio/native/lazer_audio_library.dart';
 import 'audio/playback_session.dart';
@@ -221,6 +222,9 @@ Future<void> main(List<String> args) async {
         LazerAudioLoader.importedLibraryPath = prefs.getString(
           'lazer_native_engine_path',
         );
+        // Must run before createAudioEngine: just_audio_web creates its
+        // <audio> element there but never appends it to the DOM.
+        installWebHifiDspElementCapture();
         final Future<AudioEngineSelection> selectionFuture = createAudioEngine(
           preferNative: prefs.getBool('hifi_native_engine') ?? true,
           autoMixEnabled: prefs.getBool('lazer_automix_enabled') ?? false,

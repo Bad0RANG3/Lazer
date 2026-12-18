@@ -23,7 +23,7 @@ set(_lazer_repo_root "${CMAKE_CURRENT_LIST_DIR}/..")
 option(LAZER_AUDIO_NATIVE_ENGINE
     "Build the native HiFi audio engine into the app bundle" ON)
 option(LAZER_AUDIO_NATIVE_PROBES
-    "Also build the engine's offline CTest probes" OFF)
+    "Also build the remaining CoreAudio policy CTest probes" OFF)
 # Packaging builds set this: a bundle that ships without the engine is not a
 # smaller build, it is a broken one — the app falls back to just_audio and the
 # listener only finds out from the play path badge. With this on, a missing or

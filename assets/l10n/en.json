@@ -1608,5 +1608,9 @@
   "插件包含与运行时不匹配的文件。": "The plugin contains files that do not match its runtime.",
   "插件记录保存失败。": "Could not save the plugin record.",
   "插件返回了不允许的音源地址。": "The plugin returned a network source that is not allowed.",
-  "插件以 ZIP 导入，可用 Lua 或 WebAssembly 编写。每个插件运行在独立沙箱中，只能访问清单声明的网络域名、存储和文件沙箱。": "Plugins are imported as ZIP files and can be written in Lua or WebAssembly. Each plugin runs in an isolated sandbox and can only access the network domains, storage and file sandbox declared in its manifest."
+  "插件以 ZIP 导入，可用 Lua 或 WebAssembly 编写。每个插件运行在独立沙箱中，只能访问清单声明的网络域名、存储和文件沙箱。": "Plugins are imported as ZIP files and can be written in Lua or WebAssembly. Each plugin runs in an isolated sandbox and can only access the network domains, storage and file sandbox declared in its manifest.",
+  "Web Audio DSP 状态": "Web Audio DSP status",
+  "Web Audio DSP 已就绪": "Web Audio DSP ready",
+  "Web Audio DSP 未就绪": "Web Audio DSP not ready",
+  "前级增益": "Preamp gain"
 }
