@@ -16,7 +16,8 @@ const lazerFlutterConfig = {
 // Keep normal `flutter run/build web` working without the Vercel packer.
 if (lazerFlutterConfig.canvasKitBaseUrl.startsWith('__LAZER_')) {
   lazerFlutterConfig.canvasKitBaseUrl = 'canvaskit';
-  lazerFlutterConfig.assetBase = '';
+  // AssetManager asserts that assetBase ends with a slash in debug builds.
+  lazerFlutterConfig.assetBase = '/';
   lazerFlutterConfig.fontFallbackBaseUrl = 'fonts/';
 }
 _flutter.loader.load({
